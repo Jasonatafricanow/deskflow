@@ -17,14 +17,95 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace {
 
 constexpr unsigned char kPngSignature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
 constexpr int kMaxImageDimension = 16384;
-// In Qt6's PNG writer, quality=90 maps to fast zlib compression (level 1),
-// achieving ~40-50x smaller payloads than raw BMP in ~15-25 ms.
-constexpr int kFastPngQuality = 90;
+// Qt6 maps PNG quality to zlib level via ((100 - quality) * 9) / 91.
+// quality=90 yields 90/91 == 0 (uncompressed!), whereas quality=80 yields
+// 180/91 == 1 (Z_BEST_SPEED), shrinking 30 MB screenshots to ~1-2 MB quickly.
+constexpr int kFastPngQuality = 80;
+
+bool tryCopyStandardDibToImage(const uint8_t *raw, size_t rawSize, QImage &outImage)
+{
+  if (raw == nullptr || rawSize < sizeof(BITMAPINFOHEADER)) {
+    return false;
+  }
+
+  BITMAPINFOHEADER header{};
+  std::memcpy(&header, raw, sizeof(header));
+  if (header.biSize < sizeof(BITMAPINFOHEADER) || header.biWidth <= 0 || header.biHeight == 0 || header.biPlanes != 1) {
+    return false;
+  }
+
+  const int width = static_cast<int>(header.biWidth);
+  const int64_t height64 = std::abs(static_cast<int64_t>(header.biHeight));
+  if (width > kMaxImageDimension || height64 <= 0 || height64 > kMaxImageDimension) {
+    return false;
+  }
+  const int height = static_cast<int>(height64);
+  const bool topDown = (header.biHeight < 0);
+
+  size_t pixelOffset = header.biSize;
+  if (header.biBitCount == 32 && header.biCompression == BI_BITFIELDS) {
+    // BI_BITFIELDS stores three 32-bit RGB masks right after a 40-byte BITMAPINFOHEADER,
+    // or inside BITMAPV4HEADER/BITMAPV5HEADER starting at offset 40.
+    constexpr size_t maskOffset = sizeof(BITMAPINFOHEADER);
+    if (rawSize < maskOffset + 3 * sizeof(DWORD)) {
+      return false;
+    }
+    DWORD masks[3]{};
+    std::memcpy(masks, raw + maskOffset, sizeof(masks));
+    if (masks[0] != 0x00FF0000u || masks[1] != 0x0000FF00u || masks[2] != 0x000000FFu) {
+      return false;
+    }
+    if (header.biSize == sizeof(BITMAPINFOHEADER)) {
+      pixelOffset += 3 * sizeof(DWORD);
+    }
+  } else if (header.biCompression != BI_RGB || (header.biBitCount != 32 && header.biBitCount != 24)) {
+    return false;
+  }
+
+  if (pixelOffset > rawSize) {
+    return false;
+  }
+
+  const uint8_t *srcPixels = raw + pixelOffset;
+  const size_t availBytes = rawSize - pixelOffset;
+  QImage image(width, height, QImage::Format_RGB32);
+  if (image.isNull()) {
+    return false;
+  }
+
+  if (header.biBitCount == 32) {
+    const size_t srcStride = static_cast<size_t>(width) * 4;
+    if (srcStride > availBytes / static_cast<size_t>(height)) {
+      return false;
+    }
+    for (int y = 0; y < height; ++y) {
+      const int srcRow = topDown ? y : (height - 1 - y);
+      std::memcpy(image.scanLine(y), srcPixels + static_cast<size_t>(srcRow) * srcStride, srcStride);
+    }
+  } else {
+    const size_t srcStride = ((static_cast<size_t>(width) * 3 + 3) / 4) * 4;
+    if (srcStride > availBytes / static_cast<size_t>(height)) {
+      return false;
+    }
+    for (int y = 0; y < height; ++y) {
+      const int srcRow = topDown ? y : (height - 1 - y);
+      const uint8_t *rowIn = srcPixels + static_cast<size_t>(srcRow) * srcStride;
+      auto *rowOut = reinterpret_cast<QRgb *>(image.scanLine(y));
+      for (int x = 0; x < width; ++x) {
+        rowOut[x] = qRgb(rowIn[x * 3 + 2], rowIn[x * 3 + 1], rowIn[x * 3]);
+      }
+    }
+  }
+
+  outImage = std::move(image);
+  return true;
+}
 
 } // namespace
 
@@ -123,62 +204,21 @@ std::string MSWindowsClipboardPNGConverter::dibHandleToPng(HANDLE dibData)
     return {};
   }
 
-  MSWindowsClipboardBitmapConverter bitmapConverter;
-  const std::string dib = bitmapConverter.toIClipboard(dibData);
-  if (dib.size() < sizeof(BITMAPINFOHEADER)) {
-    return {};
+  QImage image;
+  size_t rawDibSize = 0;
+  if (const void *locked = GlobalLock(dibData); locked != nullptr) {
+    rawDibSize = GlobalSize(dibData);
+    tryCopyStandardDibToImage(static_cast<const uint8_t *>(locked), rawDibSize, image);
+    GlobalUnlock(dibData);
   }
 
-  BITMAPINFOHEADER header{};
-  std::memcpy(&header, dib.data(), sizeof(header));
-  if (header.biWidth <= 0 || header.biHeight == 0 || header.biPlanes != 1 || header.biCompression != BI_RGB) {
-    return {};
-  }
-
-  const int width = static_cast<int>(header.biWidth);
-  const int64_t height64 = std::abs(static_cast<int64_t>(header.biHeight));
-  if (width > kMaxImageDimension || height64 <= 0 || height64 > kMaxImageDimension) {
-    return {};
-  }
-  const int height = static_cast<int>(height64);
-  const bool topDown = (header.biHeight < 0);
-  const size_t pixelOffset = header.biSize;
-  if (pixelOffset > dib.size()) {
-    return {};
-  }
-
-  QImage image(width, height, QImage::Format_RGB32);
   if (image.isNull()) {
-    return {};
-  }
-
-  const auto *srcPixels = reinterpret_cast<const uint8_t *>(dib.data() + pixelOffset);
-  const size_t availBytes = dib.size() - pixelOffset;
-
-  if (header.biBitCount == 32) {
-    const size_t srcStride = static_cast<size_t>(width) * 4;
-    if (srcStride > availBytes / static_cast<size_t>(height)) {
+    MSWindowsClipboardBitmapConverter bitmapConverter;
+    const std::string dib = bitmapConverter.toIClipboard(dibData);
+    rawDibSize = dib.size();
+    if (!tryCopyStandardDibToImage(reinterpret_cast<const uint8_t *>(dib.data()), dib.size(), image)) {
       return {};
     }
-    for (int y = 0; y < height; ++y) {
-      const int srcRow = topDown ? y : (height - 1 - y);
-      std::memcpy(image.scanLine(y), srcPixels + static_cast<size_t>(srcRow) * srcStride, srcStride);
-    }
-  } else if (header.biBitCount == 24) {
-    const size_t srcStride = ((static_cast<size_t>(width) * 3 + 3) / 4) * 4;
-    if (srcStride > availBytes / static_cast<size_t>(height)) {
-      return {};
-    }
-    for (int y = 0; y < height; ++y) {
-      const int srcRow = topDown ? y : (height - 1 - y);
-      const uint8_t *rowIn = srcPixels + static_cast<size_t>(srcRow) * srcStride;
-      auto *rowOut = reinterpret_cast<QRgb *>(image.scanLine(y));
-      for (int x = 0; x < width; ++x) {
-        rowOut[x] = qRgb(rowIn[x * 3 + 2], rowIn[x * 3 + 1], rowIn[x * 3]);
-      }
-    }
-  } else {
-    return {};
   }
 
   QByteArray pngBytes;
@@ -189,7 +229,7 @@ std::string MSWindowsClipboardPNGConverter::dibHandleToPng(HANDLE dibData)
   }
 
   std::string result(pngBytes.constData(), static_cast<size_t>(pngBytes.size()));
-  LOG_INFO("clipboard DIB encoded to PNG: %zu -> %zu bytes", dib.size(), result.size());
+  LOG_INFO("clipboard DIB encoded to PNG: %zu -> %zu bytes", rawDibSize, result.size());
   return result;
 }
 

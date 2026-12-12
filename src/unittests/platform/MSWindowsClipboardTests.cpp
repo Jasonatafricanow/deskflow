@@ -238,7 +238,8 @@ void MSWindowsClipboardTests::pngPassthroughTrimsTrailingPadding()
 
 void MSWindowsClipboardTests::pngDibRoundTrip()
 {
-  QImage img(2, 2, QImage::Format_RGB32);
+  QImage img(64, 64, QImage::Format_RGB32);
+  img.fill(QColor(0x20, 0x40, 0x60));
   img.setPixelColor(0, 0, QColor(0x10, 0x20, 0x30));
   img.setPixelColor(1, 0, QColor(0x40, 0x50, 0x60));
   img.setPixelColor(0, 1, QColor(0x70, 0x80, 0x90));
@@ -247,7 +248,7 @@ void MSWindowsClipboardTests::pngDibRoundTrip()
   QByteArray pngBytes;
   QBuffer buf(&pngBytes);
   QVERIFY(buf.open(QIODevice::WriteOnly));
-  QVERIFY(img.save(&buf, "PNG", 90));
+  QVERIFY(img.save(&buf, "PNG", 80));
   const std::string png(pngBytes.constData(), static_cast<size_t>(pngBytes.size()));
 
   HANDLE hDib = MSWindowsClipboardPNGConverter::pngToDibHandle(png);
@@ -255,17 +256,20 @@ void MSWindowsClipboardTests::pngDibRoundTrip()
   const std::string reencoded = MSWindowsClipboardPNGConverter::dibHandleToPng(hDib);
   GlobalFree(hDib);
   QVERIFY(MSWindowsClipboardPNGConverter::isPngData(reencoded));
+  // 64x64x3 raw RGB is 12,288 bytes; verify real zlib compression is active (not level 0).
+  QVERIFY(reencoded.size() < 2048);
 
   QImage decoded;
   QVERIFY(
       decoded.loadFromData(reinterpret_cast<const uchar *>(reencoded.data()), static_cast<int>(reencoded.size()), "PNG")
   );
-  QCOMPARE(decoded.width(), 2);
-  QCOMPARE(decoded.height(), 2);
+  QCOMPARE(decoded.width(), 64);
+  QCOMPARE(decoded.height(), 64);
   QCOMPARE(decoded.pixelColor(0, 0), QColor(0x10, 0x20, 0x30));
   QCOMPARE(decoded.pixelColor(1, 0), QColor(0x40, 0x50, 0x60));
   QCOMPARE(decoded.pixelColor(0, 1), QColor(0x70, 0x80, 0x90));
   QCOMPARE(decoded.pixelColor(1, 1), QColor(0xa0, 0xb0, 0xc0));
+  QCOMPARE(decoded.pixelColor(63, 63), QColor(0x20, 0x40, 0x60));
 }
 
 void MSWindowsClipboardTests::prefersPngOverRawBitmap()
