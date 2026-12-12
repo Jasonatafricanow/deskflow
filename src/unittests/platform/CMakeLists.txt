@@ -5,7 +5,7 @@ if (WIN32)
   create_test(
     NAME MSWindowsClipboardTests
     DEPENDS platform
-    LIBS base arch Qt6::Gui Qt6::Network OpenSSL::SSL OpenSSL::Crypto ws2_32 shell32
+    LIBS base arch net mt io version Qt6::Gui ws2_32 shell32
     SOURCE MSWindowsClipboardTests.cpp
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/platform"
   )
