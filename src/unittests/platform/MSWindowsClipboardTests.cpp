@@ -11,13 +11,17 @@
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardPNGConverter.h"
+#include "platform/MSWindowsFileTransferManager.h"
 
 #include <QBuffer>
 #include <QByteArray>
 #include <QImage>
+#include <QTemporaryDir>
 #include <QtEndian>
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 void MSWindowsClipboardTests::initTestCase()
 {
@@ -31,6 +35,11 @@ void MSWindowsClipboardTests::initTestCase()
 
 void MSWindowsClipboardTests::cleanupTestCase()
 {
+  auto &mgr = MSWindowsFileTransferManager::instance();
+  mgr.shutdown();
+  mgr.setInlineThresholdOverrideForTests(0);
+  mgr.setIncludeLoopbackForTests(false);
+  mgr.setStagingRootForTests({});
   initTestCase();
 }
 
@@ -291,6 +300,153 @@ void MSWindowsClipboardTests::prefersPngOverRawBitmap()
   QVERIFY(IsClipboardFormatAvailable(CF_DIB));
   QCOMPARE(clipboard.get(IClipboard::Format::PNG), png);
   clipboard.close();
+}
+
+void MSWindowsClipboardTests::fileTransferSanitizesPaths()
+{
+  std::wstring safe;
+  QVERIFY(MSWindowsFileTransferManager::sanitizeRelativePath("docs/report.pdf", safe));
+  QCOMPARE(safe, std::wstring(L"docs\\report.pdf"));
+
+  // UTF-8 Chinese filename ("测试/报告.pdf")
+  const std::string utf8Chinese = "\xe6\xb5\x8b\xe8\xaf\x95/\xe6\x8a\xa5\xe5\x91\x8a.pdf";
+  QVERIFY(MSWindowsFileTransferManager::sanitizeRelativePath(utf8Chinese, safe));
+  QVERIFY(!safe.empty());
+
+  // Traversal, absolute paths, drive letters, and Windows reserved device names must be rejected
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("../escape.txt", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("a/../b.txt", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("/etc/passwd", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("C:\\Windows\\win.ini", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("CON", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("folder/NUL.txt", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("folder/COM1", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("bad:name.txt", safe));
+}
+
+void MSWindowsClipboardTests::fileTransferInlineRoundTrip()
+{
+  QTemporaryDir srcDir;
+  QTemporaryDir stageDir;
+  QVERIFY(srcDir.isValid());
+  QVERIFY(stageDir.isValid());
+
+  const std::filesystem::path srcRoot = std::filesystem::path(srcDir.path().toStdWString());
+  const std::filesystem::path stageRoot = std::filesystem::path(stageDir.path().toStdWString());
+  const std::filesystem::path folder = srcRoot / L"sample_dir";
+  const std::filesystem::path emptySub = folder / L"empty_sub";
+  const std::filesystem::path nestedFile = folder / L"sub" / L"hello.bin";
+  const std::filesystem::path singleFile = srcRoot / L"note.txt";
+
+  std::filesystem::create_directories(nestedFile.parent_path());
+  std::filesystem::create_directories(emptySub);
+
+  const char rawBytes[] = {'n', 'e', 's', 't', 'e', 'd', '\0', '\x01', '\x02', '\xff', '!'};
+  const std::string nestedContent(rawBytes, sizeof(rawBytes));
+  const std::string noteContent = "hello deskflow hybrid file transfer";
+  {
+    std::ofstream out(nestedFile, std::ios::binary);
+    out.write(nestedContent.data(), static_cast<std::streamsize>(nestedContent.size()));
+  }
+  {
+    std::ofstream out(singleFile, std::ios::binary);
+    out.write(noteContent.data(), static_cast<std::streamsize>(noteContent.size()));
+  }
+
+  auto &mgr = MSWindowsFileTransferManager::instance();
+  mgr.setStagingRootForTests(stageRoot);
+  mgr.setInlineThresholdOverrideForTests(1024 * 1024);
+
+  const std::string payload = mgr.serializeFromPaths({folder.wstring(), singleFile.wstring()});
+  QVERIFY(MSWindowsFileTransferManager::isInlinePayload(payload));
+  QVERIFY(!MSWindowsFileTransferManager::isLanRefPayload(payload));
+
+  MSWindowsClipboard clipboard(NULL);
+  QVERIFY(clipboard.open(0));
+  QVERIFY(clipboard.empty());
+  clipboard.add(IClipboard::Format::FileList, payload);
+  QVERIFY(clipboard.has(IClipboard::Format::FileList));
+  QVERIFY(IsClipboardFormatAvailable(CF_HDROP));
+
+  HANDLE hDrop = GetClipboardData(CF_HDROP);
+  QVERIFY(hDrop != nullptr);
+  const auto extractedTop = MSWindowsFileTransferManager::readPathsFromHDrop(hDrop);
+  clipboard.close();
+
+  QCOMPARE(extractedTop.size(), static_cast<size_t>(2));
+  const std::filesystem::path extractedFolder(extractedTop[0]);
+  const std::filesystem::path extractedSingle(extractedTop[1]);
+  QVERIFY(std::filesystem::is_directory(extractedFolder / L"empty_sub"));
+  QVERIFY(std::filesystem::is_regular_file(extractedFolder / L"sub" / L"hello.bin"));
+  QVERIFY(std::filesystem::is_regular_file(extractedSingle));
+
+  std::ifstream inNested(extractedFolder / L"sub" / L"hello.bin", std::ios::binary);
+  std::string actualNested((std::istreambuf_iterator<char>(inNested)), std::istreambuf_iterator<char>());
+  QCOMPARE(actualNested, nestedContent);
+
+  std::ifstream inNote(extractedSingle, std::ios::binary);
+  std::string actualNote((std::istreambuf_iterator<char>(inNote)), std::istreambuf_iterator<char>());
+  QCOMPARE(actualNote, noteContent);
+}
+
+void MSWindowsClipboardTests::fileTransferLanTlsRoundTrip()
+{
+  QTemporaryDir srcDir;
+  QTemporaryDir stageDir;
+  QVERIFY(srcDir.isValid());
+  QVERIFY(stageDir.isValid());
+
+  const std::filesystem::path srcRoot = std::filesystem::path(srcDir.path().toStdWString());
+  const std::filesystem::path stageRoot = std::filesystem::path(stageDir.path().toStdWString());
+  const std::filesystem::path bigFile = srcRoot / L"large_sample.bin";
+
+  std::string bigContent(256 * 1024 + 137, '\0');
+  for (size_t i = 0; i < bigContent.size(); ++i) {
+    bigContent[i] = static_cast<char>((i * 31 + 17) & 0xff);
+  }
+  {
+    std::ofstream out(bigFile, std::ios::binary);
+    out.write(bigContent.data(), static_cast<std::streamsize>(bigContent.size()));
+  }
+
+  auto &mgr = MSWindowsFileTransferManager::instance();
+  mgr.setStagingRootForTests(stageRoot);
+  mgr.setInlineThresholdOverrideForTests(1024); // Force LAN TLS path above 1 KiB
+  mgr.setIncludeLoopbackForTests(true);
+
+  const std::string payload = mgr.serializeFromPaths({bigFile.wstring()});
+  QVERIFY(MSWindowsFileTransferManager::isLanRefPayload(payload));
+  QVERIFY(!MSWindowsFileTransferManager::isInlinePayload(payload));
+  QVERIFY(payload.size() < 512);
+
+  MSWindowsFileTransferManager::LanOffer offer;
+  QVERIFY(MSWindowsFileTransferManager::parseLanRefPayload(payload, offer));
+  QVERIFY(offer.port != 0);
+  QCOMPARE(offer.totalBytes, static_cast<uint64_t>(bigContent.size()));
+
+  // Valid pull over pinned ephemeral TLS 1.3 + token
+  std::vector<std::wstring> pulledPaths;
+  QVERIFY(mgr.pullLanOfferToStaging(offer, pulledPaths));
+  QCOMPARE(pulledPaths.size(), static_cast<size_t>(1));
+
+  std::ifstream inBig(std::filesystem::path(pulledPaths[0]), std::ios::binary);
+  std::string actualBig((std::istreambuf_iterator<char>(inBig)), std::istreambuf_iterator<char>());
+  QCOMPARE(actualBig, bigContent);
+
+  // Tampered token must be rejected
+  MSWindowsFileTransferManager::LanOffer badToken = offer;
+  badToken.token[0] ^= 0x01;
+  std::vector<std::wstring> rejectedPaths;
+  QVERIFY(!mgr.pullLanOfferToStaging(badToken, rejectedPaths));
+
+  // Tampered certificate SHA-256 fingerprint must be rejected
+  MSWindowsFileTransferManager::LanOffer badCert = offer;
+  badCert.certSha256[0] ^= 0x01;
+  QVERIFY(!mgr.pullLanOfferToStaging(badCert, rejectedPaths));
+
+  mgr.setInlineThresholdOverrideForTests(0);
+  mgr.setIncludeLoopbackForTests(false);
 }
 
 QTEST_MAIN(MSWindowsClipboardTests)

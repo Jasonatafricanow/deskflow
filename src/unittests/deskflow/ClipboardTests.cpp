@@ -252,4 +252,26 @@ void ClipboardTests::pngFormatRoundTrip()
   dst.close();
 }
 
+void ClipboardTests::fileListFormatRoundTrip()
+{
+  const std::string fakeBundle("DFIL\x01\x01\x00\x00MOCKDATA", 16);
+
+  Clipboard src;
+  QVERIFY(src.open(77));
+  QVERIFY(src.empty());
+  src.add(IClipboard::Format::FileList, fakeBundle);
+  src.close();
+
+  const std::string wire = src.marshall();
+
+  Clipboard dst;
+  dst.unmarshall(wire, 88);
+  QVERIFY(dst.open(0));
+  QVERIFY(dst.has(IClipboard::Format::FileList));
+  QCOMPARE(dst.get(IClipboard::Format::FileList), fakeBundle);
+  QVERIFY(dst.empty());
+  QVERIFY(!dst.has(IClipboard::Format::FileList));
+  dst.close();
+}
+
 QTEST_MAIN(ClipboardTests)

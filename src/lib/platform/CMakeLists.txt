@@ -47,6 +47,8 @@ if(WIN32)
     MSWindowsDesks.h
     MSWindowsEventQueueBuffer.cpp
     MSWindowsEventQueueBuffer.h
+    MSWindowsFileTransferManager.cpp
+    MSWindowsFileTransferManager.h
     MSWindowsHook.cpp
     MSWindowsHook.h
     MSWindowsKeyState.cpp
@@ -185,7 +187,7 @@ add_library(platform STATIC ${PLATFORM_SOURCES})
 target_link_libraries(platform PUBLIC client ${libs})
 
 if(WIN32)
-  target_link_libraries(platform PRIVATE Qt6::Gui)
+  target_link_libraries(platform PRIVATE Qt6::Gui Qt6::Network OpenSSL::SSL OpenSSL::Crypto ws2_32 shell32)
 endif()
 
 if(UNIX)

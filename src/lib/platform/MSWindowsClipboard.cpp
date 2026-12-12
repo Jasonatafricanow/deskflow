@@ -14,6 +14,7 @@
 #include "platform/MSWindowsClipboardHTMLConverter.h"
 #include "platform/MSWindowsClipboardPNGConverter.h"
 #include "platform/MSWindowsClipboardUTF16Converter.h"
+#include "platform/MSWindowsFileTransferManager.h"
 
 //
 // MSWindowsClipboard
@@ -96,6 +97,22 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
     LOG_DEBUG("not adding 0 bytes to clipboard format: %d", format);
     return;
   }
+  if (format == Format::FileList) {
+    if (MSWindowsFileTransferManager::isInlinePayload(data)) {
+      std::vector<std::wstring> topPaths;
+      if (MSWindowsFileTransferManager::instance().extractInlinePayload(data, topPaths) && !topPaths.empty()) {
+        HANDLE dropHandle = MSWindowsFileTransferManager::createDropFilesHandle(topPaths);
+        if (dropHandle != nullptr) {
+          m_facade->write(dropHandle, CF_HDROP);
+          HANDLE effectHandle = MSWindowsFileTransferManager::createDropEffectHandle(1);
+          if (effectHandle != nullptr) {
+            m_facade->write(effectHandle, MSWindowsFileTransferManager::getPreferredDropEffectFormat());
+          }
+        }
+      }
+    }
+    return;
+  }
   bool isSucceeded = false;
   // convert data to win32 form
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
@@ -173,6 +190,9 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 
 bool MSWindowsClipboard::has(Format format) const
 {
+  if (format == Format::FileList) {
+    return IsClipboardFormatAvailable(CF_HDROP) != 0;
+  }
   if (format == Format::PNG) {
     return IsClipboardFormatAvailable(MSWindowsClipboardPNGConverter::getWin32PngFormat()) ||
            IsClipboardFormatAvailable(CF_DIB);
@@ -195,6 +215,15 @@ bool MSWindowsClipboard::has(Format format) const
 
 std::string MSWindowsClipboard::get(Format format) const
 {
+  if (format == Format::FileList) {
+    if (IsClipboardFormatAvailable(CF_HDROP)) {
+      HANDLE hDrop = GetClipboardData(CF_HDROP);
+      if (hDrop != nullptr) {
+        return MSWindowsFileTransferManager::instance().serializeFromHDrop(hDrop);
+      }
+    }
+    return std::string();
+  }
   if (format == Format::PNG) {
     const UINT pngFormat = MSWindowsClipboardPNGConverter::getWin32PngFormat();
     if (IsClipboardFormatAvailable(pngFormat)) {

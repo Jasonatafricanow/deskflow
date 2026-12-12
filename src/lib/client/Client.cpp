@@ -406,7 +406,10 @@ void Client::sendClipboard(ClipboardID id)
     // save and send data if different or not yet sent
     if (!m_sentClipboard[id] || data != m_dataClipboard[id]) {
       m_sentClipboard[id] = true;
-      m_dataClipboard[id] = data;
+      m_dataClipboard[id] = std::move(data);
+      if (m_dataClipboard[id].capacity() > m_dataClipboard[id].size() + 65536) {
+        m_dataClipboard[id].shrink_to_fit();
+      }
       m_server->onClipboardChanged(id, &clipboard);
     }
   }

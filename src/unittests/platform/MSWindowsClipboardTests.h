@@ -33,6 +33,9 @@ private Q_SLOTS:
   void pngPassthroughTrimsTrailingPadding();
   void pngDibRoundTrip();
   void prefersPngOverRawBitmap();
+  void fileTransferSanitizesPaths();
+  void fileTransferInlineRoundTrip();
+  void fileTransferLanTlsRoundTrip();
 
 private:
   Log m_log;

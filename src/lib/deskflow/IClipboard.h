@@ -52,6 +52,7 @@ public:
     HTML,        //!< HTML format, HTML fragment, UTF-8, newline is LF
     Bitmap,      //!< Bitmap format, BMP 24/32bpp, BI_RGB
     PNG,         //!< Image format, raw PNG byte stream
+    FileList,    //!< Hybrid file transfer bundle (inline <=50 MiB or LAN TLS ref >50 MiB)
     TotalFormats //!< The number of clipboard formats supported
   };
 

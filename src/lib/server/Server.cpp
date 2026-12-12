@@ -1471,7 +1471,10 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
 
   // got new data
   LOG_INFO("computer \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
-  clipboard.m_clipboardData = data;
+  clipboard.m_clipboardData = std::move(data);
+  if (clipboard.m_clipboardData.capacity() > clipboard.m_clipboardData.size() + 65536) {
+    clipboard.m_clipboardData.shrink_to_fit();
+  }
 
   // tell all clients except the sender that the clipboard is dirty
   for (ClientList::const_iterator index = m_clients.begin(); index != m_clients.end(); ++index) {

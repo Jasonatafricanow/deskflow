@@ -22,10 +22,12 @@
 #include "deskflow/Clipboard.h"
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
+#include "deskflow/OptionTypes.h"
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsClipboardPNGConverter.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
+#include "platform/MSWindowsFileTransferManager.h"
 #include "platform/MSWindowsKeyState.h"
 #include "platform/MSWindowsScreenSaver.h"
 
@@ -146,6 +148,7 @@ MSWindowsComputer::~MSWindowsComputer()
   if (m_isEnabled) {
     disable();
   }
+  MSWindowsFileTransferManager::instance().shutdown();
   m_events->adoptBuffer(nullptr);
   m_events->removeHandler(EventTypes::System, m_events->getSystemTarget());
   delete m_keyState;
@@ -322,18 +325,38 @@ void MSWindowsComputer::leave()
 bool MSWindowsComputer::setClipboard(ClipboardID id, const IClipboard *src)
 {
   if (id != kClipboardClipboard && src != nullptr) {
-    bool hasImage = false;
+    bool skipSelection = false;
     if (src->open(0)) {
-      hasImage = src->has(IClipboard::Format::PNG) || src->has(IClipboard::Format::Bitmap);
+      skipSelection = src->has(IClipboard::Format::PNG) || src->has(IClipboard::Format::Bitmap) ||
+                      src->has(IClipboard::Format::FileList);
       src->close();
     }
-    if (hasImage) {
+    if (skipSelection) {
       return true;
     }
   }
 
   m_delayedPng.clear();
   m_delayedPng.shrink_to_fit();
+
+  if (src != nullptr && src->open(0)) {
+    const bool hasFileList = src->has(IClipboard::Format::FileList);
+    std::string filePayload;
+    std::string optionalText;
+    if (hasFileList) {
+      filePayload = src->get(IClipboard::Format::FileList);
+      if (src->has(IClipboard::Format::Text)) {
+        optionalText = src->get(IClipboard::Format::Text);
+      }
+    }
+    src->close();
+
+    if (hasFileList && MSWindowsFileTransferManager::isLanRefPayload(filePayload)) {
+      return MSWindowsFileTransferManager::instance().stageDelayedLanOffer(filePayload, optionalText);
+    }
+  }
+
+  MSWindowsFileTransferManager::instance().cancelPendingLanOffer();
 
   MSWindowsClipboard dst(m_window);
   if (src != nullptr) {
@@ -415,6 +438,15 @@ void MSWindowsComputer::resetOptions()
 
 void MSWindowsComputer::setOptions(const OptionsList &options)
 {
+  for (auto it = options.begin(); it != options.end(); ++it) {
+    if (*it == kOptionClipboardSharingSize) {
+      ++it;
+      if (it == options.end()) {
+        break;
+      }
+      MSWindowsFileTransferManager::instance().setMaxClipboardSizeKB(static_cast<size_t>(*it));
+    }
+  }
   m_desks->setOptions(options);
 }
 
