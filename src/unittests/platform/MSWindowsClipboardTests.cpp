@@ -10,8 +10,14 @@
 
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
+#include "platform/MSWindowsClipboardPNGConverter.h"
 
+#include <QBuffer>
+#include <QByteArray>
+#include <QImage>
 #include <QtEndian>
+
+#include <cstring>
 
 void MSWindowsClipboardTests::initTestCase()
 {
@@ -196,6 +202,91 @@ void MSWindowsClipboardTests::preservesHealthyMacV5Bitmap()
   QCOMPARE(std::string(result, GlobalSize(handle)), dib);
   GlobalUnlock(handle);
   GlobalFree(handle);
+}
+
+void MSWindowsClipboardTests::pngPassthroughTrimsTrailingPadding()
+{
+  QImage img(2, 2, QImage::Format_RGB32);
+  img.setPixelColor(0, 0, QColor(0x11, 0x22, 0x33));
+  img.setPixelColor(1, 0, QColor(0x44, 0x55, 0x66));
+  img.setPixelColor(0, 1, QColor(0x77, 0x88, 0x99));
+  img.setPixelColor(1, 1, QColor(0xaa, 0xbb, 0xcc));
+
+  QByteArray pngBytes;
+  QBuffer buf(&pngBytes);
+  QVERIFY(buf.open(QIODevice::WriteOnly));
+  QVERIFY(img.save(&buf, "PNG", 90));
+
+  const std::string exactPng(pngBytes.constData(), static_cast<size_t>(pngBytes.size()));
+  std::string padded = exactPng;
+  padded.append(16, '\0');
+
+  HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, padded.size());
+  QVERIFY(hMem != nullptr);
+  void *ptr = GlobalLock(hMem);
+  QVERIFY(ptr != nullptr);
+  std::memcpy(ptr, padded.data(), padded.size());
+  GlobalUnlock(hMem);
+
+  MSWindowsClipboardPNGConverter converter;
+  const std::string out = converter.toIClipboard(hMem);
+  GlobalFree(hMem);
+
+  QCOMPARE(out.size(), exactPng.size());
+  QCOMPARE(out, exactPng);
+}
+
+void MSWindowsClipboardTests::pngDibRoundTrip()
+{
+  QImage img(2, 2, QImage::Format_RGB32);
+  img.setPixelColor(0, 0, QColor(0x10, 0x20, 0x30));
+  img.setPixelColor(1, 0, QColor(0x40, 0x50, 0x60));
+  img.setPixelColor(0, 1, QColor(0x70, 0x80, 0x90));
+  img.setPixelColor(1, 1, QColor(0xa0, 0xb0, 0xc0));
+
+  QByteArray pngBytes;
+  QBuffer buf(&pngBytes);
+  QVERIFY(buf.open(QIODevice::WriteOnly));
+  QVERIFY(img.save(&buf, "PNG", 90));
+  const std::string png(pngBytes.constData(), static_cast<size_t>(pngBytes.size()));
+
+  HANDLE hDib = MSWindowsClipboardPNGConverter::pngToDibHandle(png);
+  QVERIFY(hDib != nullptr);
+  const std::string reencoded = MSWindowsClipboardPNGConverter::dibHandleToPng(hDib);
+  GlobalFree(hDib);
+  QVERIFY(MSWindowsClipboardPNGConverter::isPngData(reencoded));
+
+  QImage decoded;
+  QVERIFY(
+      decoded.loadFromData(reinterpret_cast<const uchar *>(reencoded.data()), static_cast<int>(reencoded.size()), "PNG")
+  );
+  QCOMPARE(decoded.width(), 2);
+  QCOMPARE(decoded.height(), 2);
+  QCOMPARE(decoded.pixelColor(0, 0), QColor(0x10, 0x20, 0x30));
+  QCOMPARE(decoded.pixelColor(1, 0), QColor(0x40, 0x50, 0x60));
+  QCOMPARE(decoded.pixelColor(0, 1), QColor(0x70, 0x80, 0x90));
+  QCOMPARE(decoded.pixelColor(1, 1), QColor(0xa0, 0xb0, 0xc0));
+}
+
+void MSWindowsClipboardTests::prefersPngOverRawBitmap()
+{
+  QImage img(2, 2, QImage::Format_RGB32);
+  img.fill(QColor(0x12, 0x34, 0x56));
+  QByteArray pngBytes;
+  QBuffer buf(&pngBytes);
+  QVERIFY(buf.open(QIODevice::WriteOnly));
+  QVERIFY(img.save(&buf, "PNG", 90));
+  const std::string png(pngBytes.constData(), static_cast<size_t>(pngBytes.size()));
+
+  MSWindowsClipboard clipboard(NULL);
+  QVERIFY(clipboard.open(0));
+  QVERIFY(clipboard.empty());
+  clipboard.add(IClipboard::Format::PNG, png);
+  QVERIFY(clipboard.has(IClipboard::Format::PNG));
+  QVERIFY(!clipboard.has(IClipboard::Format::Bitmap));
+  QVERIFY(IsClipboardFormatAvailable(CF_DIB));
+  QCOMPARE(clipboard.get(IClipboard::Format::PNG), png);
+  clipboard.close();
 }
 
 QTEST_MAIN(MSWindowsClipboardTests)

@@ -12,6 +12,7 @@
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardFacade.h"
 #include "platform/MSWindowsClipboardHTMLConverter.h"
+#include "platform/MSWindowsClipboardPNGConverter.h"
 #include "platform/MSWindowsClipboardUTF16Converter.h"
 
 //
@@ -28,6 +29,7 @@ MSWindowsClipboard::MSWindowsClipboard(HWND window)
 {
   // add converters, most desired first
   m_converters.push_back(new MSWindowsClipboardUTF16Converter);
+  m_converters.push_back(new MSWindowsClipboardPNGConverter);
   m_converters.push_back(new MSWindowsClipboardBitmapConverter);
   m_converters.push_back(new MSWindowsClipboardHTMLConverter);
 }
@@ -48,6 +50,11 @@ void MSWindowsClipboard::setFacade(IMSWindowsClipboardFacade &facade)
   delete m_facade;
   m_facade = &facade;
   m_deleteFacade = false;
+}
+
+void MSWindowsClipboard::setDelayedPngTarget(std::string *target)
+{
+  m_delayedPngTarget = target;
 }
 
 bool MSWindowsClipboard::emptyUnowned()
@@ -100,6 +107,18 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
       if (win32Data != nullptr) {
         LOG_DEBUG("add %d bytes to clipboard format: %d", data.size(), format);
         m_facade->write(win32Data, converter->getWin32Format());
+        if (format == Format::PNG) {
+          if (m_delayedPngTarget != nullptr && m_window != nullptr) {
+            *m_delayedPngTarget = data;
+            // Register delayed rendering so legacy apps requesting CF_DIB decode on demand
+            SetClipboardData(CF_DIB, nullptr);
+          } else if (!IsClipboardFormatAvailable(CF_DIB)) {
+            HANDLE dibData = MSWindowsClipboardPNGConverter::pngToDibHandle(data);
+            if (dibData != nullptr) {
+              m_facade->write(dibData, CF_DIB);
+            }
+          }
+        }
         isSucceeded = true;
         break;
       } else {
@@ -154,6 +173,15 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 
 bool MSWindowsClipboard::has(Format format) const
 {
+  if (format == Format::PNG) {
+    return IsClipboardFormatAvailable(MSWindowsClipboardPNGConverter::getWin32PngFormat()) ||
+           IsClipboardFormatAvailable(CF_DIB);
+  }
+  if (format == Format::Bitmap && has(Format::PNG)) {
+    // Prefer compact PNG transfer over raw uncompressed 32-bit DIB
+    return false;
+  }
+
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     IMSWindowsClipboardConverter *converter = *index;
     if (converter->getFormat() == format) {
@@ -167,6 +195,26 @@ bool MSWindowsClipboard::has(Format format) const
 
 std::string MSWindowsClipboard::get(Format format) const
 {
+  if (format == Format::PNG) {
+    const UINT pngFormat = MSWindowsClipboardPNGConverter::getWin32PngFormat();
+    if (IsClipboardFormatAvailable(pngFormat)) {
+      HANDLE win32Data = GetClipboardData(pngFormat);
+      if (win32Data != nullptr) {
+        MSWindowsClipboardPNGConverter converter;
+        std::string png = converter.toIClipboard(win32Data);
+        if (!png.empty()) {
+          return png;
+        }
+      }
+    }
+    if (IsClipboardFormatAvailable(CF_DIB)) {
+      HANDLE dibData = GetClipboardData(CF_DIB);
+      if (dibData != nullptr) {
+        return MSWindowsClipboardPNGConverter::dibHandleToPng(dibData);
+      }
+    }
+    return std::string();
+  }
   // find the converter for the first clipboard format we can handle
   IMSWindowsClipboardConverter *converter = nullptr;
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {

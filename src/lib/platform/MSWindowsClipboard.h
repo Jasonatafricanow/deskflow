@@ -11,6 +11,7 @@
 #include "deskflow/IClipboard.h"
 
 #include <mutex>
+#include <string>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -55,6 +56,7 @@ public:
   std::string get(Format) const override;
 
   void setFacade(IMSWindowsClipboardFacade &facade);
+  void setDelayedPngTarget(std::string *target);
 
 private:
   void clearConverters();
@@ -75,6 +77,7 @@ private:
   static UINT s_ownershipFormat;
   IMSWindowsClipboardFacade *m_facade;
   bool m_deleteFacade;
+  std::string *m_delayedPngTarget = nullptr;
 };
 
 //! Clipboard format converter interface

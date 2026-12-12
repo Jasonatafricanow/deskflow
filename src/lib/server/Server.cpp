@@ -64,6 +64,7 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
       clipboard.m_clipboard.close();
     }
     clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
+    clipboard.m_clipboardData.shrink_to_fit();
   }
 
   // install event handlers
@@ -495,8 +496,7 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
     if (m_enableClipboard) {
       // send the clipboard data to new active computer
       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-        // Hackity hackity hack
-        if (m_clipboards[id].m_clipboard.marshall().size() > (m_maximumClipboardSize * 1024)) {
+        if (m_clipboards[id].m_clipboardData.size() > (m_maximumClipboardSize * 1024)) {
           continue;
         }
         m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
@@ -1195,6 +1195,7 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
     clipboard.m_clipboard.close();
   }
   clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
+  clipboard.m_clipboardData.shrink_to_fit();
 
   // tell all other computers to take ownership of clipboard.  tell the
   // grabber that it's clipboard isn't dirty.
@@ -1450,8 +1451,11 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
   // should be the expected client
   assert(sender == m_clients.find(clipboard.m_clipboardOwner)->second);
 
-  // get data
-  sender->getClipboard(id, &clipboard.m_clipboard);
+  // get data (platform may return false when unchanged or unsupported on this OS)
+  if (!sender->getClipboard(id, &clipboard.m_clipboard)) {
+    LOG_DEBUG("ignored computer \"%s\" update of clipboard %d (unchanged)", clipboard.m_clipboardOwner.c_str(), id);
+    return;
+  }
 
   std::string data = clipboard.m_clipboard.marshall();
   if (data.size() > m_maximumClipboardSize * 1024) {

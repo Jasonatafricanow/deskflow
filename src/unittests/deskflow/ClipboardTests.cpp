@@ -230,4 +230,26 @@ void ClipboardTests::equalClipboards()
   clipboard2.close();
 }
 
+void ClipboardTests::pngFormatRoundTrip()
+{
+  const std::string fakePng("\x89PNG\r\n\x1a\nMOCK", 12);
+
+  Clipboard src;
+  QVERIFY(src.open(42));
+  QVERIFY(src.empty());
+  src.add(IClipboard::Format::PNG, fakePng);
+  src.close();
+
+  const std::string wire = src.marshall();
+
+  Clipboard dst;
+  dst.unmarshall(wire, 99);
+  QVERIFY(dst.open(0));
+  QVERIFY(dst.has(IClipboard::Format::PNG));
+  QCOMPARE(dst.get(IClipboard::Format::PNG), fakePng);
+  QVERIFY(dst.empty());
+  QVERIFY(!dst.has(IClipboard::Format::PNG));
+  dst.close();
+}
+
 QTEST_MAIN(ClipboardTests)

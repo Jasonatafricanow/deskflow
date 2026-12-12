@@ -24,9 +24,10 @@ bool EiClipboard::empty()
     return false;
   }
 
-  // Clear all data
+  // Clear all data and release retained heap capacity
   for (int32_t index = 0; index < static_cast<int>(Format::TotalFormats); ++index) {
-    m_data[index] = "";
+    m_data[index].clear();
+    m_data[index].shrink_to_fit();
     m_added[index] = false;
   }
 

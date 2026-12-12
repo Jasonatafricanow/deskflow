@@ -23,6 +23,7 @@
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
 #include "platform/MSWindowsClipboard.h"
+#include "platform/MSWindowsClipboardPNGConverter.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
 #include "platform/MSWindowsKeyState.h"
@@ -318,10 +319,25 @@ void MSWindowsComputer::leave()
   m_isOnComputer = false;
 }
 
-bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
+bool MSWindowsComputer::setClipboard(ClipboardID id, const IClipboard *src)
 {
+  if (id != kClipboardClipboard && src != nullptr) {
+    bool hasImage = false;
+    if (src->open(0)) {
+      hasImage = src->has(IClipboard::Format::PNG) || src->has(IClipboard::Format::Bitmap);
+      src->close();
+    }
+    if (hasImage) {
+      return true;
+    }
+  }
+
+  m_delayedPng.clear();
+  m_delayedPng.shrink_to_fit();
+
   MSWindowsClipboard dst(m_window);
   if (src != nullptr) {
+    dst.setDelayedPngTarget(&m_delayedPng);
     // save clipboard data
     return Clipboard::copy(&dst, src);
   } else {
@@ -352,7 +368,6 @@ void MSWindowsComputer::checkClipboards()
     LOG_DEBUG("clipboard changed: lost ownership and no notification received");
     m_ownClipboard = false;
     sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
   }
 }
 
@@ -418,11 +433,20 @@ void *MSWindowsComputer::getEventTarget() const
   return const_cast<MSWindowsComputer *>(this);
 }
 
-bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
+bool MSWindowsComputer::getClipboard(ClipboardID id, IClipboard *dst) const
 {
+  // Windows only has a single clipboard; skip duplicate X11 selection reads/transfers.
+  if (id != kClipboardClipboard) {
+    return false;
+  }
+
+  const DWORD seq = GetClipboardSequenceNumber();
+  if (seq != 0 && dst != nullptr && dst->getTime() == seq) {
+    return false;
+  }
+
   MSWindowsClipboard src(m_window);
-  Clipboard::copy(dst, &src);
-  return true;
+  return Clipboard::copy(dst, &src, seq);
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -947,6 +971,43 @@ bool MSWindowsComputer::onEvent(HWND, UINT msg, WPARAM wParam, LPARAM lParam, LR
     return 0; // message processed
   }
 
+  case WM_RENDERFORMAT: {
+    if (wParam == CF_DIB && !m_delayedPng.empty()) {
+      LOG_DEBUG("rendering delayed CF_DIB from cached PNG (%zu bytes)", m_delayedPng.size());
+      HANDLE dibData = MSWindowsClipboardPNGConverter::pngToDibHandle(m_delayedPng);
+      if (dibData != nullptr && SetClipboardData(CF_DIB, dibData) == nullptr) {
+        GlobalFree(dibData);
+      }
+    }
+    *result = 0;
+    return true;
+  }
+
+  case WM_RENDERALLFORMATS: {
+    if (!m_delayedPng.empty() && OpenClipboard(m_window)) {
+      LOG_DEBUG("rendering delayed CF_DIB before shutdown");
+      HANDLE dibData = MSWindowsClipboardPNGConverter::pngToDibHandle(m_delayedPng);
+      if (dibData != nullptr && SetClipboardData(CF_DIB, dibData) == nullptr) {
+        GlobalFree(dibData);
+      }
+      CloseClipboard();
+    }
+    m_delayedPng.clear();
+    m_delayedPng.shrink_to_fit();
+    *result = 0;
+    return true;
+  }
+
+  case WM_DESTROYCLIPBOARD: {
+    if (!m_delayedPng.empty()) {
+      LOG_DEBUG("clearing cached delayed clipboard PNG");
+      m_delayedPng.clear();
+      m_delayedPng.shrink_to_fit();
+    }
+    *result = 0;
+    return true;
+  }
+
   case WM_DISPLAYCHANGE:
     return onDisplayChange();
 
@@ -1353,7 +1414,6 @@ void MSWindowsComputer::onClipboardChange()
       LOG_DEBUG("clipboard changed: lost ownership");
       m_ownClipboard = false;
       sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-      sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
     }
   } else if (!m_ownClipboard) {
     LOG_DEBUG("clipboard changed: %s owned", kAppId);

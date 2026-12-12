@@ -19,6 +19,7 @@
 #include "net/TSocketMultiplexerMethodJob.h"
 #include <net/SslLogger.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -30,6 +31,7 @@
 // SecureSocket
 //
 static const std::size_t s_maxInputBufferSize = 1024 * 1024;
+static constexpr uint32_t s_maxWriteChunkSize = 64 * 1024;
 
 static const float s_retryDelay = 0.01f;
 
@@ -118,9 +120,8 @@ void SecureSocket::secureAccept()
 TCPSocket::JobResult SecureSocket::doRead()
 {
   using enum JobResult;
-  static uint8_t buffer[4096];
-  static const auto bufferSize = std::size(buffer);
-  memset(buffer, 0, bufferSize);
+  static constexpr int bufferSize = 16384;
+  uint8_t buffer[bufferSize];
   int bytesRead = 0;
   int status = 0;
 
@@ -184,13 +185,20 @@ TCPSocket::JobResult SecureSocket::doWrite()
   if (m_writeRetry) {
     bufferSize = m_writeRetrySize;
   } else {
-    bufferSize = m_outputBuffer.getSize();
+    const uint32_t queuedSize = m_outputBuffer.getSize();
+    bufferSize = static_cast<int>(std::min<uint32_t>(queuedSize, s_maxWriteChunkSize));
     if (bufferSize != 0) {
       if (bufferSize > m_writeStaticBufferSize) {
-        m_writeStaticBuffer = realloc(m_writeStaticBuffer, bufferSize);
+        void *resized = realloc(m_writeStaticBuffer, static_cast<size_t>(bufferSize));
+        if (resized == nullptr) {
+          return Break;
+        }
+        m_writeStaticBuffer = resized;
         m_writeStaticBufferSize = bufferSize;
       }
-      memcpy(m_writeStaticBuffer, m_outputBuffer.peek(bufferSize), bufferSize);
+      memcpy(
+          m_writeStaticBuffer, m_outputBuffer.peek(static_cast<uint32_t>(bufferSize)), static_cast<size_t>(bufferSize)
+      );
     }
   }
 
@@ -358,6 +366,8 @@ void SecureSocket::initContext(bool server)
 
   if (m_ssl->m_context == nullptr) {
     SslLogger::logError();
+  } else {
+    SSL_CTX_set_mode(m_ssl->m_context, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
   }
 
   if (m_securityLevel == SecurityLevel::PeerAuth) {

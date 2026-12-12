@@ -118,6 +118,7 @@ TransferState ClipboardChunk::assemble(
       return Oversize;
     }
 
+    dataCached.reserve(state.expectedSize);
     LOG_DEBUG("start receiving clipboard data, expected size=%zu", state.expectedSize);
     return Started;
   } else if (mark == ChunkType::DataChunk) {

@@ -30,6 +30,9 @@ private Q_SLOTS:
   void isOwnedByDeskflow();
   void normalisesMalformedMacBitmap();
   void preservesHealthyMacV5Bitmap();
+  void pngPassthroughTrimsTrailingPadding();
+  void pngDibRoundTrip();
+  void prefersPngOverRawBitmap();
 
 private:
   Log m_log;
