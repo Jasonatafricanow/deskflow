@@ -433,7 +433,7 @@ bool createEphemeralServerSslContext(SSL_CTX *&outCtx, std::array<uint8_t, 32> &
     return false;
   }
 
-  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
   if (SSL_CTX_use_certificate(ctx, cert) != 1 || SSL_CTX_use_PrivateKey(ctx, pkey) != 1) {
     SSL_CTX_free(ctx);
     X509_free(cert);
@@ -1505,7 +1505,7 @@ bool MSWindowsFileTransferManager::pullLanOfferInternal(
     closesocket(sock);
     return false;
   }
-  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
 
   SSL *ssl = SSL_new(ctx);
   if (ssl == nullptr) {

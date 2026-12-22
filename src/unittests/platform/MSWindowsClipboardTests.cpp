@@ -6,6 +6,15 @@
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include "MSWindowsClipboardTests.h"
 
 #include "platform/MSWindowsClipboard.h"
@@ -19,9 +28,22 @@
 #include <QTemporaryDir>
 #include <QtEndian>
 
+#ifdef X509_NAME
+#undef X509_NAME
+#endif
+#ifdef X509_EXTENSIONS
+#undef X509_EXTENSIONS
+#endif
+#ifdef X509_CERT_PAIR
+#undef X509_CERT_PAIR
+#endif
+
+#include <openssl/ssl.h>
+
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 
 void MSWindowsClipboardTests::initTestCase()
 {
@@ -444,6 +466,89 @@ void MSWindowsClipboardTests::fileTransferLanTlsRoundTrip()
   MSWindowsFileTransferManager::LanOffer badCert = offer;
   badCert.certSha256[0] ^= 0x01;
   QVERIFY(!mgr.pullLanOfferToStaging(badCert, rejectedPaths));
+
+  mgr.setInlineThresholdOverrideForTests(0);
+  mgr.setIncludeLoopbackForTests(false);
+}
+
+void MSWindowsClipboardTests::fileTransferLanTlsRejectsTls12()
+{
+  QTemporaryDir srcDir;
+  QTemporaryDir stageDir;
+  QVERIFY(srcDir.isValid());
+  QVERIFY(stageDir.isValid());
+
+  const std::filesystem::path srcRoot = std::filesystem::path(srcDir.path().toStdWString());
+  const std::filesystem::path stageRoot = std::filesystem::path(stageDir.path().toStdWString());
+  const std::filesystem::path probeFile = srcRoot / L"tls_probe.bin";
+  {
+    std::ofstream out(probeFile, std::ios::binary);
+    const std::string probeContent(2048, 'T');
+    out.write(probeContent.data(), static_cast<std::streamsize>(probeContent.size()));
+  }
+
+  auto &mgr = MSWindowsFileTransferManager::instance();
+  mgr.setStagingRootForTests(stageRoot);
+  mgr.setInlineThresholdOverrideForTests(1024); // Force LAN TLS path above 1 KiB
+  mgr.setIncludeLoopbackForTests(true);
+
+  const std::string payload = mgr.serializeFromPaths({probeFile.wstring()});
+  MSWindowsFileTransferManager::LanOffer offer;
+  QVERIFY(MSWindowsFileTransferManager::parseLanRefPayload(payload, offer));
+  QVERIFY(offer.port != 0);
+
+  struct ScopedSocket
+  {
+    SOCKET fd = INVALID_SOCKET;
+    explicit ScopedSocket(SOCKET s) : fd(s) {}
+    ScopedSocket(const ScopedSocket &) = delete;
+    ScopedSocket &operator=(const ScopedSocket &) = delete;
+    ~ScopedSocket() { closesocket(fd); }
+  };
+
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(offer.port);
+  QVERIFY(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+  const DWORD timeoutMs = 5000;
+
+  // A TLS 1.2-max client must be rejected by the TLS 1.3 LAN server
+  {
+    ScopedSocket sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    QVERIFY(sock.fd != INVALID_SOCKET);
+    setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+    setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+    QCOMPARE(connect(sock.fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)), 0);
+
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(SSL_CTX_new(TLS_client_method()), &SSL_CTX_free);
+    QVERIFY(ctx != nullptr);
+    QVERIFY(SSL_CTX_set_max_proto_version(ctx.get(), TLS1_2_VERSION) == 1);
+
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(ctx.get()), &SSL_free);
+    QVERIFY(ssl != nullptr);
+    QCOMPARE(SSL_set_fd(ssl.get(), static_cast<int>(sock.fd)), 1);
+    QVERIFY(SSL_connect(ssl.get()) != 1);
+  }
+
+  // A TLS 1.3 client must succeed and negotiate TLS 1.3
+  {
+    ScopedSocket sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    QVERIFY(sock.fd != INVALID_SOCKET);
+    setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+    setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+    QCOMPARE(connect(sock.fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)), 0);
+
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(SSL_CTX_new(TLS_client_method()), &SSL_CTX_free);
+    QVERIFY(ctx != nullptr);
+    QVERIFY(SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) == 1);
+
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(ctx.get()), &SSL_free);
+    QVERIFY(ssl != nullptr);
+    QCOMPARE(SSL_set_fd(ssl.get(), static_cast<int>(sock.fd)), 1);
+    QCOMPARE(SSL_connect(ssl.get()), 1);
+    QCOMPARE(SSL_version(ssl.get()), TLS1_3_VERSION);
+    SSL_shutdown(ssl.get());
+  }
 
   mgr.setInlineThresholdOverrideForTests(0);
   mgr.setIncludeLoopbackForTests(false);
