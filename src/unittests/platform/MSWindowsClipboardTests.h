@@ -36,6 +36,7 @@ private Q_SLOTS:
   void fileTransferSanitizesPaths();
   void fileTransferInlineRoundTrip();
   void fileTransferLanTlsRoundTrip();
+  void fileTransferLanTlsRejectsTls12();
 
 private:
   Log m_log;
