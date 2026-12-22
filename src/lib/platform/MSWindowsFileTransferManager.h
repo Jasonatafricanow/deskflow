@@ -14,9 +14,12 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -43,6 +46,8 @@ class MSWindowsFileTransferManager
 public:
   static constexpr uint64_t kDefaultInlineThresholdBytes = 50ULL * 1024 * 1024;
   static constexpr uint64_t kMaxInlinePayloadBytes = 54ULL * 1024 * 1024;
+  static constexpr uint64_t kMaxLanTransferBytes = 4ULL * 1024 * 1024 * 1024;
+  static constexpr uint64_t kMinFreeDiskReserveBytes = 512ULL * 1024 * 1024;
   static constexpr uint32_t kMaxEntryCount = 10000;
   static constexpr size_t kStreamChunkBytes = 256 * 1024;
 
@@ -67,6 +72,9 @@ public:
   //! Override inline threshold (primarily for unit tests). Pass 0 to restore default.
   void setInlineThresholdOverrideForTests(uint64_t thresholdBytes);
 
+  //! Override maximum LAN transfer size cap (primarily for unit tests). Pass 0 to restore default.
+  void setMaxLanTransferBytesForTests(uint64_t maxBytes);
+
   //! Override staging root directory (primarily for unit tests). Pass empty path to restore default.
   void setStagingRootForTests(const std::filesystem::path &root);
 
@@ -76,11 +84,26 @@ public:
   //! Get the current effective inline threshold in bytes.
   uint64_t effectiveInlineThresholdBytes() const;
 
+  //! Get the current effective LAN transfer byte cap.
+  uint64_t effectiveMaxLanTransferBytes() const;
+
   //! Build a DFIL v1 payload (inline or LAN reference) from a Windows CF_HDROP handle.
   std::string serializeFromHDrop(HANDLE hDrop);
 
-  //! Build a DFIL v1 payload (inline or LAN reference) from explicit local paths.
+  //! Build a DFIL v1 payload (inline or LAN reference) from explicit local paths (revokes prior outgoing offers).
   std::string serializeFromPaths(const std::vector<std::wstring> &paths);
+
+  //! Publish outgoing files (revoking prior outgoing offers) and build a DFIL v1 payload.
+  std::string publishOutgoingFiles(const std::vector<std::wstring> &paths);
+
+  //! Revoke all active outgoing LAN offers and stop the ephemeral LAN TLS listener.
+  void clearOutgoingOffers();
+
+  //! Return true if any unexpired outgoing LAN offers are currently active.
+  bool hasActiveOutgoingOffers() const;
+
+  //! Return true if the ephemeral LAN TLS server is currently listening.
+  bool isTlsServerRunning() const;
 
   //! Check whether a DFIL payload is a LAN reference (Mode 2).
   static bool isLanRefPayload(const std::string &payload);
@@ -126,7 +149,14 @@ private:
     bool isDir = false;
     std::string relPathUtf8;
     std::wstring sourcePath;
+    std::wstring sourceRoot;
     uint64_t fileSize = 0;
+  };
+
+  struct ServerWorker
+  {
+    std::thread thread;
+    std::atomic<bool> finished{false};
   };
 
   struct OutgoingOffer
@@ -152,8 +182,11 @@ private:
 
   bool ensureWinsockInitialized();
   bool ensureTlsServerRunning(uint16_t &outPort, std::array<uint8_t, 32> &outCertSha256);
+  void stopTlsServer();
+  void stopTlsServerLocked();
+  void pruneFinishedWorkers();
   void serverAcceptLoop();
-  void handleIncomingClient(uintptr_t clientSockHandle);
+  void handleIncomingClient(uintptr_t clientSockHandle, uint32_t peerIp);
 
   bool ensureClipWindowThreadRunning();
   void clipWindowThreadMain(std::promise<HWND> *readyPromise);
@@ -178,17 +211,18 @@ private:
   mutable std::mutex m_configMutex;
   size_t m_maxClipboardSizeKB = 64 * 1024;
   uint64_t m_inlineThresholdOverride = 0;
+  uint64_t m_maxLanTransferBytesOverride = 0;
   std::filesystem::path m_stagingRootOverride;
   bool m_includeLoopbackForTests = false;
   bool m_cleanedStartup = false;
-  std::atomic<uint64_t> m_transferCounter{0};
 
   // Winsock init state
   std::mutex m_wsaMutex;
   bool m_wsaInitialized = false;
 
   // Ephemeral TLS 1.3 LAN server state
-  std::mutex m_serverMutex;
+  std::mutex m_serverLifecycleMutex;
+  mutable std::mutex m_serverMutex;
   void *m_sslServerCtx = nullptr; // SSL_CTX*
   uintptr_t m_listenSocket = static_cast<uintptr_t>(~0ULL);
   uint16_t m_serverPort = 0;
@@ -196,9 +230,14 @@ private:
   std::atomic<bool> m_serverStop{false};
   std::thread m_serverThread;
   std::atomic<int> m_activeServerWorkers{0};
+  std::mutex m_workersMutex;
+  std::vector<std::unique_ptr<ServerWorker>> m_serverWorkers;
+  std::mutex m_activeSocketsMutex;
+  std::set<uintptr_t> m_activeClientSockets;
+  std::unordered_map<uint32_t, int> m_activeConnectionsPerIp;
 
-  // Active outgoing >50 MiB offers (keep last 4, 30-min TTL)
-  std::mutex m_offersMutex;
+  // Active outgoing >50 MiB offers (latest offer only, 30-min TTL)
+  mutable std::mutex m_offersMutex;
   std::deque<OutgoingOffer> m_outgoingOffers;
 
   // Dedicated background clipboard-owner window thread for delayed CF_HDROP

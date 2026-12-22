@@ -32,11 +32,17 @@ private Q_SLOTS:
   void preservesHealthyMacV5Bitmap();
   void pngPassthroughTrimsTrailingPadding();
   void pngDibRoundTrip();
+  void pngToDibRejectsDecompressionBomb();
+  void dibToPngRejectsMalformedDib();
   void prefersPngOverRawBitmap();
   void fileTransferSanitizesPaths();
+  void fileTransferRejectsNtfsJunctionsAndReparsePoints();
   void fileTransferInlineRoundTrip();
   void fileTransferLanTlsRoundTrip();
   void fileTransferLanTlsRejectsTls12();
+  void fileTransferEnforcesLanByteCap();
+  void fileTransferRevokesOutgoingOffersAndStopsServer();
+  void fileTransferEnforcesPerIpLimitAndCleanShutdown();
 
 private:
   Log m_log;

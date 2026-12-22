@@ -27,6 +27,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   sonar:
     # This job would fail for contributors who open PRs as the workflow runs outside of our repo
@@ -47,7 +50,7 @@ jobs:
           apt install -qqq git curl unzip gcovr dirmngr gpg > /dev/null
 
       - name: Fancy Checkout
-        uses: sithlord48/fancy-checkout@v2
+        uses: sithlord48/fancy-checkout@8db15be361005e6d51b0a3b51b39bebd4cde170c # v2
 
       - name: Install project dependencies
         uses: ./.github/actions/install-dependencies
@@ -55,7 +58,7 @@ jobs:
           like: "debian"
 
       - name: Install Build Wrapper
-        uses: SonarSource/sonarqube-scan-action/install-build-wrapper@v8
+        uses: SonarSource/sonarqube-scan-action/install-build-wrapper@70bad232163b09d998ea0707ee80c0ec80798c16 # v8
 
       - name: Configure
         run: |
@@ -91,7 +94,7 @@ jobs:
           echo "csv=$paths" >> $GITHUB_OUTPUT
 
       - name: SonarQube Scan
-        uses: SonarSource/sonarqube-scan-action@v8
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8
         with:
           args: >
             -Dsonar.coverageReportPaths=${{ steps.coverage-paths.outputs.csv }}

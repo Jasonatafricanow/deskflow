@@ -65,7 +65,7 @@ runs:
 
     - name: Install Qt
       if: ${{runner.os != 'Linux' }}
-      uses: jurplel/install-qt-action@v4
+      uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
       env:
         AQT_CONFIG: ${{ github.workspace }}/.github/actions/install-dependencies/aqt.ini
       with:
@@ -77,13 +77,13 @@ runs:
     - name: Build and cache vcpkg
       if: ${{ runner.os == 'Windows' }}
       id: vcpkg
-      uses: johnwason/vcpkg-action@v8
+      uses: johnwason/vcpkg-action@04c68c847bf5196ecaa72331ecf51208583916ef # v8
       with:
         pkgs: openssl
         extra-args: --classic --host-triplet=${{inputs.vcpkg-triplet}}
         triplet: ${{inputs.vcpkg-triplet}}
         token: ${{ github.token }}
-        revision: master
+        revision: a1a481ffa1643ace9c52b416a862a10537467ea1 # master
 
     - name: Install Wix
       if: ${{ runner.os == 'Windows' }}

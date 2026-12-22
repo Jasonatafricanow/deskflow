@@ -62,6 +62,8 @@ bool MSWindowsClipboard::emptyUnowned()
 {
   LOG_DEBUG("empty clipboard");
 
+  MSWindowsFileTransferManager::instance().clearOutgoingOffers();
+
   // empty the clipboard (and take ownership)
   if (!EmptyClipboard()) {
     // unable to cause this in integ tests, but this error has never

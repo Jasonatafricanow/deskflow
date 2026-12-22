@@ -21,6 +21,9 @@
 #include <QHostAddress>
 #include <QNetworkInterface>
 
+#include <Wtsapi32.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -44,10 +47,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <cwchar>
 #include <cwctype>
+#include <limits>
 #include <memory>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 
 namespace {
 
@@ -61,12 +67,14 @@ constexpr UINT kMsgStageOffer = WM_APP + 1;
 constexpr UINT kMsgQuitWindow = WM_APP + 2;
 constexpr wchar_t kClipWindowClassName[] = L"DeskflowDelayedFileClipWindow";
 
-constexpr size_t kMaxOutgoingOffers = 4;
 constexpr auto kOfferTtl = std::chrono::minutes(30);
 constexpr int kMaxConcurrentWorkers = 4;
+constexpr int kMaxConcurrentConnectionsPerIp = 2;
+constexpr auto kAuthDeadline = std::chrono::seconds(5);
 constexpr int kConnectTimeoutMs = 2000;
 constexpr int kSocketIoTimeoutMs = 15000;
 constexpr int kSocketBufferBytes = 1024 * 1024;
+constexpr int kMaxPathRecursionDepth = 128;
 constexpr uint32_t kMaxTopLevelItems = 4096;
 constexpr uint32_t kMaxHosts = 32;
 constexpr uint32_t kMaxPathBytes = 4096;
@@ -264,6 +272,37 @@ bool sslReadU64(SSL *ssl, uint64_t &out, const std::function<bool()> &shouldCanc
   return readU64(p, buf + 8, out);
 }
 
+bool isUnicodeWhitespace(wchar_t ch)
+{
+  if (std::iswspace(ch) != 0) {
+    return true;
+  }
+  switch (ch) {
+  case 0x0085: // NEXT LINE
+  case 0x00A0: // NO-BREAK SPACE
+  case 0x1680: // OGHAM SPACE MARK
+  case 0x2000: // EN QUAD .. HAIR SPACE
+  case 0x2001:
+  case 0x2002:
+  case 0x2003:
+  case 0x2004:
+  case 0x2005:
+  case 0x2006:
+  case 0x2007:
+  case 0x2008:
+  case 0x2009:
+  case 0x200A:
+  case 0x2028: // LINE SEPARATOR
+  case 0x2029: // PARAGRAPH SEPARATOR
+  case 0x202F: // NARROW NO-BREAK SPACE
+  case 0x205F: // MEDIUM MATHEMATICAL SPACE
+  case 0x3000: // IDEOGRAPHIC SPACE
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool isReservedWindowsName(const std::wstring &component)
 {
   std::wstring stem = component;
@@ -271,19 +310,698 @@ bool isReservedWindowsName(const std::wstring &component)
   if (dot != std::wstring::npos) {
     stem.resize(dot);
   }
+  while (!stem.empty() && isUnicodeWhitespace(stem.back())) {
+    stem.pop_back();
+  }
+  if (stem.empty()) {
+    return false;
+  }
+
   std::wstring upper;
   upper.reserve(stem.size());
   for (wchar_t ch : stem) {
-    upper.push_back(static_cast<wchar_t>(std::towupper(ch)));
+    if (ch >= L'a' && ch <= L'z') {
+      upper.push_back(static_cast<wchar_t>(ch - L'a' + L'A'));
+    } else {
+      upper.push_back(ch);
+    }
   }
 
-  if (upper == L"CON" || upper == L"PRN" || upper == L"AUX" || upper == L"NUL") {
+  if (upper == L"CON" || upper == L"PRN" || upper == L"AUX" || upper == L"NUL" || upper == L"CONIN$" ||
+      upper == L"CONOUT$") {
     return true;
   }
   if (upper.size() == 4 && (upper.rfind(L"COM", 0) == 0 || upper.rfind(L"LPT", 0) == 0)) {
-    return upper[3] >= L'1' && upper[3] <= L'9';
+    const wchar_t d = upper[3];
+    return (d >= L'0' && d <= L'9') || d == 0x00B9 || d == 0x00B2 || d == 0x00B3;
   }
   return false;
+}
+
+std::wstring bytesToHexWide(const uint8_t *data, size_t len)
+{
+  static constexpr wchar_t kHexDigits[] = L"0123456789abcdef";
+  std::wstring out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; ++i) {
+    out.push_back(kHexDigits[(data[i] >> 4) & 0x0F]);
+    out.push_back(kHexDigits[data[i] & 0x0F]);
+  }
+  return out;
+}
+
+std::filesystem::path normalizeWindowsPath(const std::filesystem::path &path)
+{
+  std::filesystem::path norm = path.lexically_normal().make_preferred();
+  while (!norm.empty() && norm != norm.root_path() && norm.filename().empty()) {
+    norm = norm.parent_path();
+  }
+  return norm;
+}
+
+struct ProcessSecurityContext
+{
+  bool isElevated = false;
+  bool isSystem = false;
+  std::vector<BYTE> processUserSidBuf;
+  std::wstring processUserSidStr;
+
+  PSID processUserSid() const
+  {
+    return processUserSidBuf.empty() ? nullptr : const_cast<BYTE *>(processUserSidBuf.data());
+  }
+};
+
+bool isValidSidString(const std::wstring &sid)
+{
+  if (sid.size() < 4 || sid[0] != L'S' || sid[1] != L'-') {
+    return false;
+  }
+  for (size_t i = 2; i < sid.size(); ++i) {
+    const wchar_t ch = sid[i];
+    if (!((ch >= L'0' && ch <= L'9') || ch == L'-')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool queryProcessSecurityContext(ProcessSecurityContext &outCtx)
+{
+  outCtx = ProcessSecurityContext{};
+  HANDLE hToken = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+    return false;
+  }
+
+  DWORD needed = 0;
+  GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+  if (needed == 0) {
+    CloseHandle(hToken);
+    return false;
+  }
+
+  std::vector<BYTE> tokenUserBuf(needed);
+  if (!GetTokenInformation(hToken, TokenUser, tokenUserBuf.data(), needed, &needed)) {
+    CloseHandle(hToken);
+    return false;
+  }
+
+  const auto *tokenUser = reinterpret_cast<const TOKEN_USER *>(tokenUserBuf.data());
+  if (tokenUser->User.Sid == nullptr) {
+    CloseHandle(hToken);
+    return false;
+  }
+
+  const DWORD sidLen = GetLengthSid(tokenUser->User.Sid);
+  outCtx.processUserSidBuf.resize(sidLen);
+  if (!CopySid(sidLen, outCtx.processUserSidBuf.data(), tokenUser->User.Sid)) {
+    CloseHandle(hToken);
+    return false;
+  }
+
+  outCtx.isSystem = (IsWellKnownSid(outCtx.processUserSid(), WinLocalSystemSid) != FALSE);
+
+  LPWSTR sidStr = nullptr;
+  if (ConvertSidToStringSidW(outCtx.processUserSid(), &sidStr) && sidStr != nullptr) {
+    outCtx.processUserSidStr = sidStr;
+    LocalFree(sidStr);
+  }
+
+  TOKEN_ELEVATION elevation = {};
+  DWORD elevSize = sizeof(elevation);
+  if (GetTokenInformation(hToken, TokenElevation, &elevation, sizeof(elevation), &elevSize)) {
+    outCtx.isElevated = (elevation.TokenIsElevated != 0);
+  }
+  if (outCtx.isSystem) {
+    outCtx.isElevated = true;
+  }
+
+  CloseHandle(hToken);
+  return !outCtx.processUserSidBuf.empty() && isValidSidString(outCtx.processUserSidStr);
+}
+
+bool queryActiveConsoleUserSid(DWORD &outSessionId, std::wstring &outSidStr)
+{
+  outSidStr.clear();
+  outSessionId = WTSGetActiveConsoleSessionId();
+  if (outSessionId == 0xFFFFFFFFu) {
+    return false;
+  }
+
+  HANDLE userToken = nullptr;
+  if (!WTSQueryUserToken(outSessionId, &userToken)) {
+    return false;
+  }
+
+  DWORD needed = 0;
+  GetTokenInformation(userToken, TokenUser, nullptr, 0, &needed);
+  if (needed > 0) {
+    std::vector<BYTE> tokenUserBuf(needed);
+    if (GetTokenInformation(userToken, TokenUser, tokenUserBuf.data(), needed, &needed)) {
+      const auto *tokenUser = reinterpret_cast<const TOKEN_USER *>(tokenUserBuf.data());
+      if (tokenUser->User.Sid != nullptr) {
+        LPWSTR sidStr = nullptr;
+        if (ConvertSidToStringSidW(tokenUser->User.Sid, &sidStr) && sidStr != nullptr) {
+          if (isValidSidString(sidStr)) {
+            outSidStr = sidStr;
+          }
+          LocalFree(sidStr);
+        }
+      }
+    }
+  }
+
+  CloseHandle(userToken);
+  return !outSidStr.empty();
+}
+
+std::wstring buildRestrictiveSddl(bool isElevated, const std::wstring &allowedUserSidStr, bool traverseOnly)
+{
+  std::wstring sddl = traverseOnly ? L"D:P(A;;FA;;;SY)(A;;FA;;;BA)" : L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+  if (isValidSidString(allowedUserSidStr) && allowedUserSidStr != L"S-1-5-18" &&
+      allowedUserSidStr != L"S-1-5-32-544") {
+    if (traverseOnly) {
+      sddl += L"(A;;FX;;;" + allowedUserSidStr + L")";
+    } else if (isElevated) {
+      // Grant read/execute to active interactive console user so Explorer can copy staged files
+      // without allowing unprivileged user processes to modify or plant junctions in SYSTEM staging.
+      sddl += L"(A;OICI;FRFX;;;" + allowedUserSidStr + L")";
+    } else {
+      sddl += L"(A;OICI;FA;;;" + allowedUserSidStr + L")";
+    }
+  }
+  return sddl;
+}
+
+bool hasReparsePointInPath(const std::filesystem::path &rawPath)
+{
+  const std::filesystem::path normPath = normalizeWindowsPath(rawPath);
+  if (normPath.empty()) {
+    return true;
+  }
+  std::filesystem::path current;
+  for (const auto &part : normPath) {
+    if (part.empty() || part == L".") {
+      continue;
+    }
+    current /= part;
+    if (current == normPath.root_name() || current == normPath.root_path()) {
+      continue;
+    }
+    const DWORD attrs = GetFileAttributesW(current.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        continue;
+      }
+      return true;
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasReparsePointBetween(const std::filesystem::path &rawBase, const std::filesystem::path &rawTarget)
+{
+  const std::filesystem::path base = normalizeWindowsPath(rawBase);
+  const std::filesystem::path target = normalizeWindowsPath(rawTarget);
+  if (base.empty() || target.empty()) {
+    return true;
+  }
+
+  const DWORD baseAttrs = GetFileAttributesW(base.c_str());
+  if (baseAttrs == INVALID_FILE_ATTRIBUTES || (baseAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return true;
+  }
+
+  const std::filesystem::path rel = target.lexically_relative(base);
+  if (rel.empty()) {
+    return true;
+  }
+
+  std::filesystem::path current = base;
+  for (const auto &part : rel) {
+    if (part.empty() || part == L".") {
+      continue;
+    }
+    if (part == L"..") {
+      return true;
+    }
+    current /= part;
+    const DWORD attrs = GetFileAttributesW(current.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isTrustedOwnerSid(PSID ownerSid, const ProcessSecurityContext &secCtx)
+{
+  if (ownerSid == nullptr) {
+    return false;
+  }
+  if (IsWellKnownSid(ownerSid, WinLocalSystemSid) != FALSE ||
+      IsWellKnownSid(ownerSid, WinBuiltinAdministratorsSid) != FALSE) {
+    return true;
+  }
+  if (!secCtx.isElevated && secCtx.processUserSid() != nullptr &&
+      EqualSid(ownerSid, secCtx.processUserSid()) != FALSE) {
+    return true;
+  }
+  return false;
+}
+
+bool verifyDirectoryOwnerAndNotReparse(const std::filesystem::path &dir, const ProcessSecurityContext &secCtx)
+{
+  HANDLE hDir = CreateFileW(
+      dir.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr
+  );
+  if (hDir == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+
+  BY_HANDLE_FILE_INFORMATION bhfi = {};
+  if (!GetFileInformationByHandle(hDir, &bhfi) || (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    CloseHandle(hDir);
+    return false;
+  }
+
+  PSID ownerSid = nullptr;
+  PSECURITY_DESCRIPTOR ownerSd = nullptr;
+  const DWORD rc = GetSecurityInfo(
+      hDir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &ownerSid, nullptr, nullptr, nullptr, &ownerSd
+  );
+  CloseHandle(hDir);
+  if (rc != ERROR_SUCCESS || ownerSid == nullptr) {
+    if (ownerSd != nullptr) {
+      LocalFree(ownerSd);
+    }
+    return false;
+  }
+
+  const bool trusted = isTrustedOwnerSid(ownerSid, secCtx);
+  LocalFree(ownerSd);
+  return trusted;
+}
+
+bool ensureParentDirectoriesNoReparse(const std::filesystem::path &rawParentDir)
+{
+  const std::filesystem::path parentDir = normalizeWindowsPath(rawParentDir);
+  if (parentDir.empty()) {
+    return false;
+  }
+  std::filesystem::path current;
+  for (const auto &part : parentDir) {
+    if (part.empty() || part == L".") {
+      continue;
+    }
+    current /= part;
+    if (current == parentDir.root_name() || current == parentDir.root_path()) {
+      continue;
+    }
+    DWORD attrs = GetFileAttributesW(current.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      const DWORD err = GetLastError();
+      if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+        return false;
+      }
+      if (!CreateDirectoryW(current.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        return false;
+      }
+      attrs = GetFileAttributesW(current.c_str());
+    }
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ensureSecureDirectory(
+    const std::filesystem::path &rawDir, const std::wstring &sddl, const ProcessSecurityContext &secCtx
+)
+{
+  const std::filesystem::path dir = normalizeWindowsPath(rawDir);
+  if (dir.empty() || hasReparsePointInPath(dir)) {
+    return false;
+  }
+  if (!ensureParentDirectoriesNoReparse(dir.parent_path())) {
+    return false;
+  }
+
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) ||
+      sd == nullptr) {
+    return false;
+  }
+
+  BOOL daclPresent = FALSE;
+  PACL dacl = nullptr;
+  BOOL daclDefaulted = FALSE;
+  if (!GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) || !daclPresent || dacl == nullptr) {
+    LocalFree(sd);
+    return false;
+  }
+
+  SECURITY_ATTRIBUTES sa = {};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = sd;
+  sa.bInheritHandle = FALSE;
+
+  if (!CreateDirectoryW(dir.c_str(), &sa) && GetLastError() != ERROR_ALREADY_EXISTS) {
+    LocalFree(sd);
+    return false;
+  }
+
+  HANDLE hDir = CreateFileW(
+      dir.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr
+  );
+  if (hDir == INVALID_HANDLE_VALUE) {
+    LocalFree(sd);
+    return false;
+  }
+
+  BY_HANDLE_FILE_INFORMATION bhfi = {};
+  if (!GetFileInformationByHandle(hDir, &bhfi) || (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    CloseHandle(hDir);
+    LocalFree(sd);
+    return false;
+  }
+
+  PSID ownerSid = nullptr;
+  PSECURITY_DESCRIPTOR ownerSd = nullptr;
+  const DWORD getRc = GetSecurityInfo(
+      hDir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &ownerSid, nullptr, nullptr, nullptr, &ownerSd
+  );
+  if (getRc != ERROR_SUCCESS || ownerSid == nullptr) {
+    if (ownerSd != nullptr) {
+      LocalFree(ownerSd);
+    }
+    CloseHandle(hDir);
+    LocalFree(sd);
+    return false;
+  }
+
+  const bool ownerOk = isTrustedOwnerSid(ownerSid, secCtx);
+  LocalFree(ownerSd);
+  if (!ownerOk) {
+    LOG_WARN("file transfer: untrusted owner on staging directory");
+    CloseHandle(hDir);
+    LocalFree(sd);
+    return false;
+  }
+
+  const DWORD setRc = SetSecurityInfo(
+      hDir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl,
+      nullptr
+  );
+  CloseHandle(hDir);
+  LocalFree(sd);
+
+  return setRc == ERROR_SUCCESS && !hasReparsePointInPath(dir);
+}
+
+bool verifyDirectoryWritable(const std::filesystem::path &dir)
+{
+  std::array<uint8_t, 16> rnd = {};
+  if (RAND_bytes(rnd.data(), static_cast<int>(rnd.size())) != 1) {
+    return false;
+  }
+  const std::filesystem::path probe = dir / (L".write_probe_" + bytesToHexWide(rnd.data(), rnd.size()));
+  HANDLE hProbe = CreateFileW(
+      probe.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+      FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE,
+      nullptr
+  );
+  if (hProbe == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  CloseHandle(hProbe);
+  return true;
+}
+
+bool createSubdirectoriesSafely(const std::filesystem::path &baseDir, const std::filesystem::path &safeRelativeDir)
+{
+  const DWORD baseAttrs = GetFileAttributesW(baseDir.c_str());
+  if (baseAttrs == INVALID_FILE_ATTRIBUTES || (baseAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (baseAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return false;
+  }
+
+  std::filesystem::path current = baseDir;
+  for (const auto &part : safeRelativeDir) {
+    if (part.empty() || part == L".") {
+      continue;
+    }
+    if (part == L"..") {
+      return false;
+    }
+    current /= part;
+    DWORD attrs = GetFileAttributesW(current.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      if (!CreateDirectoryW(current.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        return false;
+      }
+      attrs = GetFileAttributesW(current.c_str());
+    }
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void removePathSafely(const std::filesystem::path &target, int depth = 0)
+{
+  if (depth > kMaxPathRecursionDepth || target.empty()) {
+    return;
+  }
+  const DWORD attrs = GetFileAttributesW(target.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    return;
+  }
+
+  // Never traverse reparse points (NTFS junctions / symlinks): unlink the reparse point itself.
+  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      RemoveDirectoryW(target.c_str());
+    } else {
+      DeleteFileW(target.c_str());
+    }
+    return;
+  }
+
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+    if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+      SetFileAttributesW(target.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    DeleteFileW(target.c_str());
+    return;
+  }
+
+  const std::wstring pattern = (target / L"*").wstring();
+  WIN32_FIND_DATAW ffd = {};
+  HANDLE hFind = FindFirstFileW(pattern.c_str(), &ffd);
+  if (hFind != INVALID_HANDLE_VALUE) {
+    do {
+      if (std::wcscmp(ffd.cFileName, L".") == 0 || std::wcscmp(ffd.cFileName, L"..") == 0) {
+        continue;
+      }
+      const std::filesystem::path child = target / ffd.cFileName;
+      if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+          RemoveDirectoryW(child.c_str());
+        } else {
+          DeleteFileW(child.c_str());
+        }
+      } else if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        removePathSafely(child, depth + 1);
+      } else {
+        const DWORD childAttrs = GetFileAttributesW(child.c_str());
+        if (childAttrs != INVALID_FILE_ATTRIBUTES && (childAttrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+            (childAttrs & FILE_ATTRIBUTE_READONLY) != 0) {
+          SetFileAttributesW(child.c_str(), childAttrs & ~FILE_ATTRIBUTE_READONLY);
+        }
+        DeleteFileW(child.c_str());
+      }
+    } while (FindNextFileW(hFind, &ffd));
+    FindClose(hFind);
+  }
+
+  if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+    SetFileAttributesW(target.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+  }
+  RemoveDirectoryW(target.c_str());
+}
+
+bool hasSufficientDiskSpace(const std::filesystem::path &dir, uint64_t requiredBytes)
+{
+  ULARGE_INTEGER freeBytesAvailable = {};
+  if (!GetDiskFreeSpaceExW(dir.c_str(), &freeBytesAvailable, nullptr, nullptr)) {
+    LOG_WARN("file transfer: GetDiskFreeSpaceExW failed (err=%lu)", GetLastError());
+    return false;
+  }
+  const uint64_t freeBytes = freeBytesAvailable.QuadPart;
+  if (freeBytes <= MSWindowsFileTransferManager::kMinFreeDiskReserveBytes) {
+    return false;
+  }
+  const uint64_t usableBytes = freeBytes - MSWindowsFileTransferManager::kMinFreeDiskReserveBytes;
+  return requiredBytes <= usableBytes;
+}
+
+HANDLE openRegularSourceFileNoReparse(const std::wstring &path, const std::wstring &sourceRoot)
+{
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+      (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return INVALID_HANDLE_VALUE;
+  }
+  if (!sourceRoot.empty() && hasReparsePointBetween(sourceRoot, path)) {
+    return INVALID_HANDLE_VALUE;
+  }
+
+  HANDLE hFile = CreateFileW(
+      path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr
+  );
+  if (hFile == INVALID_HANDLE_VALUE) {
+    return INVALID_HANDLE_VALUE;
+  }
+
+  BY_HANDLE_FILE_INFORMATION bhfi = {};
+  if (!GetFileInformationByHandle(hFile, &bhfi) || (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+      (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    CloseHandle(hFile);
+    return INVALID_HANDLE_VALUE;
+  }
+  return hFile;
+}
+
+bool waitForSocketReady(
+    SOCKET sock, bool waitRead, bool waitWrite, std::chrono::steady_clock::time_point deadline,
+    const std::function<bool()> &shouldCancel
+)
+{
+  while (true) {
+    if (shouldCancel && shouldCancel()) {
+      return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const int64_t remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const long sliceMs = static_cast<long>(std::min<int64_t>(std::max<int64_t>(remainingMs, 1), 250));
+
+    fd_set readSet;
+    fd_set writeSet;
+    fd_set exceptSet;
+    FD_ZERO(&readSet);
+    FD_ZERO(&writeSet);
+    FD_ZERO(&exceptSet);
+    if (waitRead) {
+      FD_SET(sock, &readSet);
+    }
+    if (waitWrite) {
+      FD_SET(sock, &writeSet);
+    }
+    FD_SET(sock, &exceptSet);
+
+    timeval tv = {};
+    tv.tv_sec = sliceMs / 1000;
+    tv.tv_usec = (sliceMs % 1000) * 1000;
+
+    const int sel = select(0, waitRead ? &readSet : nullptr, waitWrite ? &writeSet : nullptr, &exceptSet, &tv);
+    if (sel < 0) {
+      return false;
+    }
+    if (sel == 0) {
+      continue;
+    }
+    if (FD_ISSET(sock, &exceptSet)) {
+      return false;
+    }
+    if ((waitRead && FD_ISSET(sock, &readSet)) || (waitWrite && FD_ISSET(sock, &writeSet))) {
+      return true;
+    }
+  }
+}
+
+bool sslAcceptWithDeadline(
+    SSL *ssl, SOCKET sock, std::chrono::steady_clock::time_point deadline, const std::function<bool()> &shouldCancel
+)
+{
+  while (true) {
+    if (shouldCancel && shouldCancel()) {
+      return false;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    const int rc = SSL_accept(ssl);
+    if (rc == 1) {
+      return true;
+    }
+    const int err = SSL_get_error(ssl, rc);
+    if (err == SSL_ERROR_WANT_READ) {
+      if (!waitForSocketReady(sock, true, false, deadline, shouldCancel)) {
+        return false;
+      }
+    } else if (err == SSL_ERROR_WANT_WRITE) {
+      if (!waitForSocketReady(sock, false, true, deadline, shouldCancel)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+}
+
+bool sslReadExactWithDeadline(
+    SSL *ssl, SOCKET sock, void *data, size_t len, std::chrono::steady_clock::time_point deadline,
+    const std::function<bool()> &shouldCancel
+)
+{
+  auto *ptr = static_cast<char *>(data);
+  size_t remaining = len;
+  while (remaining > 0) {
+    if (shouldCancel && shouldCancel()) {
+      return false;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    const int toRead = static_cast<int>(std::min<size_t>(remaining, MSWindowsFileTransferManager::kStreamChunkBytes));
+    const int n = SSL_read(ssl, ptr, toRead);
+    if (n > 0) {
+      ptr += n;
+      remaining -= static_cast<size_t>(n);
+      continue;
+    }
+    const int err = SSL_get_error(ssl, n);
+    if (err == SSL_ERROR_WANT_READ) {
+      if (!waitForSocketReady(sock, true, false, deadline, shouldCancel)) {
+        return false;
+      }
+    } else if (err == SSL_ERROR_WANT_WRITE) {
+      if (!waitForSocketReady(sock, false, true, deadline, shouldCancel)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool isRfc1918Ipv4(uint32_t ipHostOrder)
@@ -447,12 +1165,11 @@ bool createEphemeralServerSslContext(SSL_CTX *&outCtx, std::array<uint8_t, 32> &
   return true;
 }
 
-bool readFileIntoString(const std::wstring &path, uint64_t expectedSize, std::string &dst)
+bool readFileIntoString(
+    const std::wstring &path, const std::wstring &sourceRoot, uint64_t expectedSize, std::string &dst
+)
 {
-  HANDLE hFile = CreateFileW(
-      path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr
-  );
+  HANDLE hFile = openRegularSourceFileNoReparse(path, sourceRoot);
   if (hFile == INVALID_HANDLE_VALUE) {
     return false;
   }
@@ -567,26 +1284,8 @@ void MSWindowsFileTransferManager::shutdown()
     m_clipWindow = nullptr;
   }
 
-  // Stop ephemeral LAN TLS server
-  m_serverStop.store(true);
-  {
-    std::scoped_lock lock(m_serverMutex);
-    if (m_listenSocket != static_cast<uintptr_t>(INVALID_SOCKET)) {
-      closesocket(static_cast<SOCKET>(m_listenSocket));
-      m_listenSocket = static_cast<uintptr_t>(INVALID_SOCKET);
-    }
-    if (m_serverThread.joinable()) {
-      m_serverThread.join();
-    }
-    for (int i = 0; i < 60 && m_activeServerWorkers.load() > 0; ++i) {
-      Sleep(50);
-    }
-    if (m_sslServerCtx != nullptr) {
-      SSL_CTX_free(static_cast<SSL_CTX *>(m_sslServerCtx));
-      m_sslServerCtx = nullptr;
-    }
-    m_serverPort = 0;
-  }
+  // Stop ephemeral LAN TLS server and join all worker threads before freeing SSL_CTX / WSACleanup
+  stopTlsServer();
 
   {
     std::scoped_lock lock(m_offersMutex);
@@ -614,6 +1313,12 @@ void MSWindowsFileTransferManager::setInlineThresholdOverrideForTests(uint64_t t
   m_inlineThresholdOverride = thresholdBytes;
 }
 
+void MSWindowsFileTransferManager::setMaxLanTransferBytesForTests(uint64_t maxBytes)
+{
+  std::scoped_lock lock(m_configMutex);
+  m_maxLanTransferBytesOverride = maxBytes;
+}
+
 void MSWindowsFileTransferManager::setStagingRootForTests(const std::filesystem::path &root)
 {
   std::scoped_lock lock(m_configMutex);
@@ -638,6 +1343,47 @@ uint64_t MSWindowsFileTransferManager::effectiveInlineThresholdBytes() const
   }
   const uint64_t safeCap = static_cast<uint64_t>(m_maxClipboardSizeKB - 2048) * 1024ULL;
   return std::min<uint64_t>(kDefaultInlineThresholdBytes, safeCap);
+}
+
+uint64_t MSWindowsFileTransferManager::effectiveMaxLanTransferBytes() const
+{
+  std::scoped_lock lock(m_configMutex);
+  if (m_maxLanTransferBytesOverride > 0) {
+    return m_maxLanTransferBytesOverride;
+  }
+  return kMaxLanTransferBytes;
+}
+
+void MSWindowsFileTransferManager::clearOutgoingOffers()
+{
+  bool hadOffers = false;
+  {
+    std::scoped_lock lock(m_offersMutex);
+    hadOffers = !m_outgoingOffers.empty();
+    m_outgoingOffers.clear();
+  }
+  if (hadOffers || isTlsServerRunning()) {
+    stopTlsServer();
+  }
+}
+
+bool MSWindowsFileTransferManager::hasActiveOutgoingOffers() const
+{
+  std::scoped_lock lock(m_offersMutex);
+  const auto now = std::chrono::steady_clock::now();
+  for (const auto &offer : m_outgoingOffers) {
+    if ((now - offer.createdAt) <= kOfferTtl) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool MSWindowsFileTransferManager::isTlsServerRunning() const
+{
+  std::scoped_lock lock(m_serverMutex);
+  return m_listenSocket != static_cast<uintptr_t>(INVALID_SOCKET) && m_serverPort != 0 && m_sslServerCtx != nullptr &&
+         !m_serverStop.load();
 }
 
 std::string MSWindowsFileTransferManager::wideToUtf8(const std::wstring &wide)
@@ -693,7 +1439,7 @@ bool MSWindowsFileTransferManager::sanitizeRelativePath(const std::string &utf8R
     if (part.empty() || part == L"." || part == L"..") {
       return false;
     }
-    if (part.back() == L' ' || part.back() == L'.') {
+    if (isUnicodeWhitespace(part.back()) || part.back() == L'.') {
       return false;
     }
     if (isReservedWindowsName(part)) {
@@ -835,7 +1581,13 @@ std::string MSWindowsFileTransferManager::serializeFromHDrop(HANDLE hDrop)
 
 std::string MSWindowsFileTransferManager::serializeFromPaths(const std::vector<std::wstring> &paths)
 {
+  return publishOutgoingFiles(paths);
+}
+
+std::string MSWindowsFileTransferManager::publishOutgoingFiles(const std::vector<std::wstring> &paths)
+{
   if (paths.empty()) {
+    clearOutgoingOffers();
     return {};
   }
 
@@ -850,12 +1602,13 @@ std::string MSWindowsFileTransferManager::serializeFromPaths(const std::vector<s
       break;
     }
 
-    const DWORD attrs = GetFileAttributesW(rawPath.c_str());
+    const std::filesystem::path fsPath = normalizeWindowsPath(rawPath);
+    const std::wstring normDiskPath = fsPath.wstring();
+    const DWORD attrs = GetFileAttributesW(normDiskPath.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
       continue;
     }
 
-    const std::filesystem::path fsPath(rawPath);
     const std::wstring rawBase = fsPath.filename().wstring();
     if (rawBase.empty() || rawBase == L"." || rawBase == L"..") {
       continue;
@@ -871,76 +1624,118 @@ std::string MSWindowsFileTransferManager::serializeFromPaths(const std::vector<s
     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
       std::error_code ec;
       const uint64_t fsize = std::filesystem::file_size(fsPath, ec);
-      if (ec) {
+      if (ec || fsize > (std::numeric_limits<uint64_t>::max() - totalBytes)) {
         continue;
       }
       topLevelNames.push_back(topUtf8);
-      entries.push_back(StagedEntry{false, topUtf8, rawPath, fsize});
+      entries.push_back(StagedEntry{false, topUtf8, normDiskPath, normDiskPath, fsize});
       totalBytes += fsize;
     } else {
       topLevelNames.push_back(topUtf8);
-      entries.push_back(StagedEntry{true, topUtf8, rawPath, 0});
+      entries.push_back(StagedEntry{true, topUtf8, normDiskPath, normDiskPath, 0});
 
-      std::error_code iterEc;
-      std::filesystem::recursive_directory_iterator it(
-          fsPath, std::filesystem::directory_options::skip_permission_denied, iterEc
-      );
-      std::filesystem::recursive_directory_iterator end;
-      while (!iterEc && it != end) {
-        if (entries.size() >= kMaxEntryCount) {
-          LOG_WARN("file transfer: reached max entry count (%u) inside folder", kMaxEntryCount);
-          break;
-        }
-        std::error_code ec;
-        const auto &cur = *it;
-        if (cur.is_symlink(ec) || ec) {
-          it.disable_recursion_pending();
-          it.increment(iterEc);
+      struct DirWalkItem
+      {
+        std::wstring diskPath;
+        std::string relUtf8;
+        int depth = 0;
+      };
+      std::vector<DirWalkItem> stack;
+      stack.push_back(DirWalkItem{normDiskPath, topUtf8, 0});
+
+      while (!stack.empty() && entries.size() < kMaxEntryCount) {
+        const DirWalkItem dirItem = std::move(stack.back());
+        stack.pop_back();
+        if (dirItem.depth >= kMaxPathRecursionDepth) {
           continue;
         }
 
-        const std::filesystem::path rel = std::filesystem::relative(cur.path(), fsPath, ec);
-        if (ec || rel.empty()) {
-          it.increment(iterEc);
+        const std::wstring searchPattern = (std::filesystem::path(dirItem.diskPath) / L"*").wstring();
+        WIN32_FIND_DATAW ffd = {};
+        HANDLE hFind = FindFirstFileW(searchPattern.c_str(), &ffd);
+        if (hFind == INVALID_HANDLE_VALUE) {
           continue;
         }
 
-        std::string relUtf8 = topUtf8 + "/" + wideToUtf8(rel.generic_wstring());
-        std::wstring checkSafe;
-        if (!sanitizeRelativePath(relUtf8, checkSafe)) {
-          it.increment(iterEc);
-          continue;
-        }
-
-        if (cur.is_directory(ec) && !ec) {
-          entries.push_back(StagedEntry{true, std::move(relUtf8), cur.path().wstring(), 0});
-        } else if (cur.is_regular_file(ec) && !ec) {
-          const uint64_t fsize = cur.file_size(ec);
-          if (!ec) {
-            entries.push_back(StagedEntry{false, std::move(relUtf8), cur.path().wstring(), fsize});
-            totalBytes += fsize;
+        do {
+          if (std::wcscmp(ffd.cFileName, L".") == 0 || std::wcscmp(ffd.cFileName, L"..") == 0) {
+            continue;
           }
-        }
-        it.increment(iterEc);
+          if (entries.size() >= kMaxEntryCount) {
+            LOG_WARN("file transfer: reached max entry count (%u) inside folder", kMaxEntryCount);
+            break;
+          }
+
+          const std::wstring childDiskPath = dirItem.diskPath + L"\\" + ffd.cFileName;
+          const DWORD childAttrs = GetFileAttributesW(childDiskPath.c_str());
+          if (childAttrs == INVALID_FILE_ATTRIBUTES || (childAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+              (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            continue;
+          }
+
+          const std::string childNameUtf8 = wideToUtf8(ffd.cFileName);
+          if (childNameUtf8.empty()) {
+            continue;
+          }
+          std::string relUtf8 = dirItem.relUtf8 + "/" + childNameUtf8;
+          std::wstring checkSafe;
+          if (!sanitizeRelativePath(relUtf8, checkSafe)) {
+            continue;
+          }
+
+          if ((childAttrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            entries.push_back(StagedEntry{true, relUtf8, childDiskPath, normDiskPath, 0});
+            stack.push_back(DirWalkItem{childDiskPath, std::move(relUtf8), dirItem.depth + 1});
+          } else {
+            ULARGE_INTEGER sz = {};
+            sz.LowPart = ffd.nFileSizeLow;
+            sz.HighPart = ffd.nFileSizeHigh;
+            const uint64_t fsize = sz.QuadPart;
+            if (fsize <= (std::numeric_limits<uint64_t>::max() - totalBytes)) {
+              entries.push_back(StagedEntry{false, std::move(relUtf8), childDiskPath, normDiskPath, fsize});
+              totalBytes += fsize;
+            }
+          }
+        } while (FindNextFileW(hFind, &ffd));
+
+        FindClose(hFind);
       }
     }
   }
 
   if (entries.empty() || topLevelNames.empty()) {
+    clearOutgoingOffers();
     return {};
   }
 
   // Estimate inline payload size to decide Inline (<= 50 MiB) vs LAN TLS (> 50 MiB)
   const uint64_t threshold = effectiveInlineThresholdBytes();
   uint64_t estimatedInlineSize = 8 + 4 + 4;
+  bool inlineSizeOverflow = false;
   for (const auto &name : topLevelNames) {
-    estimatedInlineSize += 4 + name.size();
+    const uint64_t add = 4ULL + static_cast<uint64_t>(name.size());
+    if (add > std::numeric_limits<uint64_t>::max() - estimatedInlineSize) {
+      inlineSizeOverflow = true;
+      break;
+    }
+    estimatedInlineSize += add;
   }
-  for (const auto &e : entries) {
-    estimatedInlineSize += 1 + 4 + e.relPathUtf8.size() + 8 + e.fileSize;
+  if (!inlineSizeOverflow) {
+    for (const auto &e : entries) {
+      const uint64_t metaAdd = 1ULL + 4ULL + static_cast<uint64_t>(e.relPathUtf8.size()) + 8ULL;
+      if (metaAdd > std::numeric_limits<uint64_t>::max() - estimatedInlineSize ||
+          e.fileSize > std::numeric_limits<uint64_t>::max() - (estimatedInlineSize + metaAdd)) {
+        inlineSizeOverflow = true;
+        break;
+      }
+      estimatedInlineSize += metaAdd + e.fileSize;
+    }
   }
 
-  if (totalBytes <= threshold && estimatedInlineSize <= kMaxInlinePayloadBytes) {
+  if (!inlineSizeOverflow && totalBytes <= threshold && estimatedInlineSize <= kMaxInlinePayloadBytes) {
+    // New inline clipboard file publish supersedes any prior outgoing LAN offers
+    clearOutgoingOffers();
+
     std::string payload;
     payload.reserve(static_cast<size_t>(estimatedInlineSize));
     payload.append(kDfilMagic, 4);
@@ -961,7 +1756,7 @@ std::string MSWindowsFileTransferManager::serializeFromPaths(const std::vector<s
       payload.append(e.relPathUtf8);
       appendU64(payload, e.isDir ? 0ULL : e.fileSize);
       if (!e.isDir && e.fileSize > 0) {
-        if (!readFileIntoString(e.sourcePath, e.fileSize, payload)) {
+        if (!readFileIntoString(e.sourcePath, e.sourceRoot, e.fileSize, payload)) {
           LOG_WARN("file transfer: failed to read file inline (%s)", e.relPathUtf8.c_str());
           return {};
         }
@@ -976,22 +1771,17 @@ std::string MSWindowsFileTransferManager::serializeFromPaths(const std::vector<s
   }
 
   // Large files/folders (> 50 MiB): register on ephemeral local LAN TLS server and send tiny reference
-  uint16_t port = 0;
-  std::array<uint8_t, 32> certSha256 = {};
-  if (!ensureTlsServerRunning(port, certSha256)) {
-    LOG_WARN("file transfer: failed to start LAN TLS server");
-    return {};
-  }
-
   const auto hosts = collectLocalCandidateHosts();
   if (hosts.empty()) {
     LOG_WARN("file transfer: no active LAN IPv4 addresses available");
+    clearOutgoingOffers();
     return {};
   }
 
   OutgoingOffer offer;
   if (RAND_bytes(offer.token.data(), static_cast<int>(offer.token.size())) != 1) {
     LOG_WARN("file transfer: RAND_bytes failed");
+    clearOutgoingOffers();
     return {};
   }
   offer.topLevelNames = topLevelNames;
@@ -1002,14 +1792,17 @@ std::string MSWindowsFileTransferManager::serializeFromPaths(const std::vector<s
   const std::array<uint8_t, 32> tokenCopy = offer.token;
   {
     std::scoped_lock lock(m_offersMutex);
-    const auto now = std::chrono::steady_clock::now();
-    while (!m_outgoingOffers.empty() && (now - m_outgoingOffers.front().createdAt) > kOfferTtl) {
-      m_outgoingOffers.pop_front();
-    }
-    while (m_outgoingOffers.size() >= kMaxOutgoingOffers) {
-      m_outgoingOffers.pop_front();
-    }
+    // Revoke all prior outgoing LAN offers when publishing new clipboard files
+    m_outgoingOffers.clear();
     m_outgoingOffers.push_back(std::move(offer));
+  }
+
+  uint16_t port = 0;
+  std::array<uint8_t, 32> certSha256 = {};
+  if (!ensureTlsServerRunning(port, certSha256)) {
+    LOG_WARN("file transfer: failed to start LAN TLS server");
+    clearOutgoingOffers();
+    return {};
   }
 
   std::string payload;
@@ -1091,39 +1884,38 @@ bool MSWindowsFileTransferManager::extractInlinePayload(
     std::wstring safeRel;
     if (!readU8(ptr, end, isDir) || !readStringU32(ptr, end, relUtf8, kMaxPathBytes) || !readU64(ptr, end, dataLen) ||
         !sanitizeRelativePath(relUtf8, safeRel)) {
-      std::error_code ec;
-      std::filesystem::remove_all(transferDir, ec);
+      removePathSafely(transferDir);
       return false;
     }
 
-    const std::filesystem::path targetPath = transferDir / safeRel;
-    std::error_code ec;
+    const std::filesystem::path safeRelPath(safeRel);
+    const std::filesystem::path targetPath = transferDir / safeRelPath;
     if (isDir != 0) {
-      if (dataLen != 0) {
-        std::filesystem::remove_all(transferDir, ec);
-        return false;
-      }
-      std::filesystem::create_directories(targetPath, ec);
-      if (ec) {
-        std::filesystem::remove_all(transferDir, ec);
+      if (dataLen != 0 || !createSubdirectoriesSafely(transferDir, safeRelPath)) {
+        removePathSafely(transferDir);
         return false;
       }
     } else {
       if (static_cast<uint64_t>(end - ptr) < dataLen) {
-        std::filesystem::remove_all(transferDir, ec);
+        removePathSafely(transferDir);
         return false;
       }
-      std::filesystem::create_directories(targetPath.parent_path(), ec);
-      HANDLE hFile =
-          CreateFileW(targetPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (!createSubdirectoriesSafely(transferDir, safeRelPath.parent_path())) {
+        removePathSafely(transferDir);
+        return false;
+      }
+      HANDLE hFile = CreateFileW(
+          targetPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr
+      );
       if (hFile == INVALID_HANDLE_VALUE) {
-        std::filesystem::remove_all(transferDir, ec);
+        removePathSafely(transferDir);
         return false;
       }
       const bool ok = (dataLen == 0) || writeAllToFile(hFile, ptr, static_cast<size_t>(dataLen));
       CloseHandle(hFile);
       if (!ok) {
-        std::filesystem::remove_all(transferDir, ec);
+        removePathSafely(transferDir);
         return false;
       }
       ptr += dataLen;
@@ -1162,7 +1954,7 @@ bool MSWindowsFileTransferManager::parseLanRefPayload(const std::string &payload
   if (!readBytes(ptr, end, outOffer.certSha256.data(), outOffer.certSha256.size())) {
     return false;
   }
-  if (!readU64(ptr, end, outOffer.totalBytes)) {
+  if (!readU64(ptr, end, outOffer.totalBytes) || outOffer.totalBytes > kMaxLanTransferBytes) {
     return false;
   }
 
@@ -1208,6 +2000,7 @@ bool MSWindowsFileTransferManager::ensureWinsockInitialized()
     return false;
   }
   m_wsaInitialized = true;
+  m_cancelPull.store(false);
   return true;
 }
 
@@ -1217,13 +2010,19 @@ bool MSWindowsFileTransferManager::ensureTlsServerRunning(uint16_t &outPort, std
     return false;
   }
 
-  std::scoped_lock lock(m_serverMutex);
-  if (m_listenSocket != static_cast<uintptr_t>(INVALID_SOCKET) && m_serverPort != 0 && m_sslServerCtx != nullptr &&
-      !m_serverStop.load()) {
-    outPort = m_serverPort;
-    outCertSha256 = m_serverCertSha256;
-    return true;
+  std::scoped_lock lifecycleLock(m_serverLifecycleMutex);
+  {
+    std::scoped_lock lock(m_serverMutex);
+    if (m_listenSocket != static_cast<uintptr_t>(INVALID_SOCKET) && m_serverPort != 0 && m_sslServerCtx != nullptr &&
+        !m_serverStop.load()) {
+      outPort = m_serverPort;
+      outCertSha256 = m_serverCertSha256;
+      return true;
+    }
   }
+
+  // Clean up any previously stopped server thread/workers/context before starting a fresh listener
+  stopTlsServerLocked();
 
   m_serverStop.store(false);
 
@@ -1239,8 +2038,15 @@ bool MSWindowsFileTransferManager::ensureTlsServerRunning(uint16_t &outPort, std
     return false;
   }
 
-  const int reuse = 1;
-  setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+  const int exclusive = 1;
+  const int exRc =
+      setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&exclusive), sizeof(exclusive));
+  if (exRc == SOCKET_ERROR) {
+    LOG_WARN("file transfer: failed to set SO_EXCLUSIVEADDRUSE (err=%d)", WSAGetLastError());
+    closesocket(sock);
+    SSL_CTX_free(ctx);
+    return false;
+  }
 
   struct sockaddr_in addr = {};
   addr.sin_family = AF_INET;
@@ -1261,25 +2067,147 @@ bool MSWindowsFileTransferManager::ensureTlsServerRunning(uint16_t &outPort, std
     return false;
   }
 
-  m_sslServerCtx = ctx;
-  m_listenSocket = static_cast<uintptr_t>(sock);
-  m_serverPort = ntohs(addr.sin_port);
-  m_serverCertSha256 = fingerprint;
-  m_serverThread = std::thread(&MSWindowsFileTransferManager::serverAcceptLoop, this);
+  {
+    std::scoped_lock lock(m_serverMutex);
+    m_sslServerCtx = ctx;
+    m_listenSocket = static_cast<uintptr_t>(sock);
+    m_serverPort = ntohs(addr.sin_port);
+    m_serverCertSha256 = fingerprint;
+    m_serverThread = std::thread(&MSWindowsFileTransferManager::serverAcceptLoop, this);
+    outPort = m_serverPort;
+    outCertSha256 = m_serverCertSha256;
+  }
 
-  outPort = m_serverPort;
-  outCertSha256 = m_serverCertSha256;
-  LOG_INFO("file transfer: started ephemeral LAN TLS server on port %u", m_serverPort);
+  LOG_INFO("file transfer: started ephemeral LAN TLS server on port %u", outPort);
   return true;
+}
+
+void MSWindowsFileTransferManager::stopTlsServer()
+{
+  std::scoped_lock lifecycleLock(m_serverLifecycleMutex);
+  stopTlsServerLocked();
+}
+
+void MSWindowsFileTransferManager::stopTlsServerLocked()
+{
+  m_serverStop.store(true);
+
+  SOCKET listenToClose = INVALID_SOCKET;
+  std::thread acceptThread;
+  {
+    std::scoped_lock lock(m_serverMutex);
+    if (m_listenSocket != static_cast<uintptr_t>(INVALID_SOCKET)) {
+      listenToClose = static_cast<SOCKET>(m_listenSocket);
+      m_listenSocket = static_cast<uintptr_t>(INVALID_SOCKET);
+    }
+    acceptThread = std::move(m_serverThread);
+    m_serverPort = 0;
+  }
+
+  if (listenToClose != INVALID_SOCKET) {
+    ::shutdown(listenToClose, SD_BOTH);
+    closesocket(listenToClose);
+  }
+  if (acceptThread.joinable()) {
+    acceptThread.join();
+  }
+
+  // Wake all blocking SSL calls on active client sockets before joining workers
+  std::vector<SOCKET> activeSockets;
+  {
+    std::scoped_lock lock(m_activeSocketsMutex);
+    activeSockets.reserve(m_activeClientSockets.size());
+    for (uintptr_t h : m_activeClientSockets) {
+      activeSockets.push_back(static_cast<SOCKET>(h));
+    }
+    m_activeClientSockets.clear();
+  }
+  for (SOCKET s : activeSockets) {
+    ::shutdown(s, SD_BOTH);
+    closesocket(s);
+  }
+
+  // Join EVERY worker thread before freeing SSL_CTX or calling WSACleanup
+  std::vector<std::unique_ptr<ServerWorker>> workersToJoin;
+  {
+    std::scoped_lock lock(m_workersMutex);
+    workersToJoin = std::move(m_serverWorkers);
+    m_serverWorkers.clear();
+  }
+  for (auto &w : workersToJoin) {
+    if (w && w->thread.joinable()) {
+      w->thread.join();
+    }
+  }
+
+  {
+    std::scoped_lock lock(m_activeSocketsMutex);
+    m_activeConnectionsPerIp.clear();
+  }
+
+  {
+    std::scoped_lock lock(m_serverMutex);
+    if (m_sslServerCtx != nullptr) {
+      SSL_CTX_free(static_cast<SSL_CTX *>(m_sslServerCtx));
+      m_sslServerCtx = nullptr;
+    }
+    m_serverCertSha256 = {};
+  }
+}
+
+void MSWindowsFileTransferManager::pruneFinishedWorkers()
+{
+  std::vector<std::unique_ptr<ServerWorker>> finishedWorkers;
+  {
+    std::scoped_lock lock(m_workersMutex);
+    auto it = m_serverWorkers.begin();
+    while (it != m_serverWorkers.end()) {
+      if (*it && (*it)->finished.load(std::memory_order_acquire)) {
+        finishedWorkers.push_back(std::move(*it));
+        it = m_serverWorkers.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto &w : finishedWorkers) {
+    if (w && w->thread.joinable()) {
+      w->thread.join();
+    }
+  }
 }
 
 void MSWindowsFileTransferManager::serverAcceptLoop()
 {
   while (!m_serverStop.load()) {
+    pruneFinishedWorkers();
+
     SOCKET listenSock = INVALID_SOCKET;
+    bool shouldStopIdle = false;
     {
-      std::scoped_lock lock(m_serverMutex);
+      std::scoped_lock serverLock(m_serverMutex);
       listenSock = static_cast<SOCKET>(m_listenSocket);
+      if (listenSock != INVALID_SOCKET && m_activeServerWorkers.load() == 0) {
+        std::scoped_lock offersLock(m_offersMutex);
+        const auto now = std::chrono::steady_clock::now();
+        while (!m_outgoingOffers.empty() && (now - m_outgoingOffers.front().createdAt) > kOfferTtl) {
+          m_outgoingOffers.pop_front();
+        }
+        if (m_outgoingOffers.empty()) {
+          m_listenSocket = static_cast<uintptr_t>(INVALID_SOCKET);
+          m_serverPort = 0;
+          m_serverStop.store(true);
+          shouldStopIdle = true;
+        }
+      }
+    }
+    if (shouldStopIdle) {
+      if (listenSock != INVALID_SOCKET) {
+        ::shutdown(listenSock, SD_BOTH);
+        closesocket(listenSock);
+      }
+      LOG_INFO("file transfer: stopped idle ephemeral LAN TLS server (all offers expired)");
+      break;
     }
     if (listenSock == INVALID_SOCKET) {
       break;
@@ -1298,28 +2226,74 @@ void MSWindowsFileTransferManager::serverAcceptLoop()
       continue;
     }
 
-    SOCKET clientSock = accept(listenSock, nullptr, nullptr);
+    sockaddr_in peerAddr = {};
+    int peerAddrLen = sizeof(peerAddr);
+    SOCKET clientSock = accept(listenSock, reinterpret_cast<sockaddr *>(&peerAddr), &peerAddrLen);
     if (clientSock == INVALID_SOCKET) {
       continue;
     }
 
-    if (m_activeServerWorkers.load() >= kMaxConcurrentWorkers) {
-      closesocket(clientSock);
-      continue;
+    const uint32_t peerIp = peerAddr.sin_addr.s_addr;
+    {
+      std::scoped_lock lock(m_activeSocketsMutex);
+      if (m_serverStop.load() || m_activeServerWorkers.load() >= kMaxConcurrentWorkers) {
+        closesocket(clientSock);
+        continue;
+      }
+      const auto ipIt = m_activeConnectionsPerIp.find(peerIp);
+      if (ipIt != m_activeConnectionsPerIp.end() && ipIt->second >= kMaxConcurrentConnectionsPerIp) {
+        closesocket(clientSock);
+        continue;
+      }
+      ++m_activeConnectionsPerIp[peerIp];
+      m_activeClientSockets.insert(static_cast<uintptr_t>(clientSock));
+      m_activeServerWorkers.fetch_add(1);
     }
 
-    m_activeServerWorkers.fetch_add(1);
-    std::thread([this, handle = static_cast<uintptr_t>(clientSock)]() {
-      handleIncomingClient(handle);
-      m_activeServerWorkers.fetch_sub(1);
-    }).detach();
+    auto worker = std::make_unique<ServerWorker>();
+    std::atomic<bool> *finishedFlag = &worker->finished;
+    worker->thread = std::thread([this, handle = static_cast<uintptr_t>(clientSock), peerIp, finishedFlag]() {
+      handleIncomingClient(handle, peerIp);
+      finishedFlag->store(true, std::memory_order_release);
+    });
+    {
+      std::scoped_lock lock(m_workersMutex);
+      m_serverWorkers.push_back(std::move(worker));
+    }
   }
 }
 
-void MSWindowsFileTransferManager::handleIncomingClient(uintptr_t clientSockHandle)
+void MSWindowsFileTransferManager::handleIncomingClient(uintptr_t clientSockHandle, uint32_t peerIp)
 {
   SOCKET sock = static_cast<SOCKET>(clientSockHandle);
-  configureDataSocket(sock);
+  SSL *ssl = nullptr;
+
+  auto cleanup = [&]() {
+    if (ssl != nullptr) {
+      if (!m_serverStop.load()) {
+        SSL_shutdown(ssl);
+      }
+      SSL_free(ssl);
+      ssl = nullptr;
+    }
+
+    bool shouldClose = false;
+    {
+      std::scoped_lock lock(m_activeSocketsMutex);
+      shouldClose = (m_activeClientSockets.erase(clientSockHandle) > 0);
+      auto it = m_activeConnectionsPerIp.find(peerIp);
+      if (it != m_activeConnectionsPerIp.end()) {
+        if (--it->second <= 0) {
+          m_activeConnectionsPerIp.erase(it);
+        }
+      }
+    }
+    if (shouldClose) {
+      ::shutdown(sock, SD_BOTH);
+      closesocket(sock);
+    }
+    m_activeServerWorkers.fetch_sub(1);
+  };
 
   SSL_CTX *ctx = nullptr;
   {
@@ -1327,35 +2301,53 @@ void MSWindowsFileTransferManager::handleIncomingClient(uintptr_t clientSockHand
     ctx = static_cast<SSL_CTX *>(m_sslServerCtx);
   }
   if (ctx == nullptr) {
-    closesocket(sock);
+    cleanup();
     return;
   }
 
-  SSL *ssl = SSL_new(ctx);
+  ssl = SSL_new(ctx);
   if (ssl == nullptr) {
-    closesocket(sock);
+    cleanup();
     return;
   }
   SSL_set_fd(ssl, static_cast<int>(sock));
 
   const auto shouldCancel = [this]() { return m_serverStop.load(); };
 
-  auto cleanup = [&]() {
-    SSL_shutdown(ssl);
-    SSL_free(ssl);
-    closesocket(sock);
-  };
+  // Enforce strict total wall-clock deadline across TLS handshake + 37-byte token authentication
+  u_long nonBlocking = 1;
+  if (ioctlsocket(sock, FIONBIO, &nonBlocking) != 0) {
+    cleanup();
+    return;
+  }
 
-  if (SSL_accept(ssl) != 1) {
+  const auto authDeadline = std::chrono::steady_clock::now() + kAuthDeadline;
+  if (!sslAcceptWithDeadline(ssl, sock, authDeadline, shouldCancel)) {
     cleanup();
     return;
   }
 
   char req[37];
-  if (!sslReadExact(ssl, req, sizeof(req), shouldCancel)) {
+  if (!sslReadExactWithDeadline(ssl, sock, req, sizeof(req), authDeadline, shouldCancel)) {
     cleanup();
     return;
   }
+
+  u_long blocking = 0;
+  if (ioctlsocket(sock, FIONBIO, &blocking) != 0) {
+    cleanup();
+    return;
+  }
+
+  // Short timeout for error status reply before full data socket configuration
+  const DWORD authReplyTimeout = 1000;
+  setsockopt(
+      sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&authReplyTimeout), sizeof(authReplyTimeout)
+  );
+  setsockopt(
+      sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&authReplyTimeout), sizeof(authReplyTimeout)
+  );
+
   if (std::memcmp(req, kDfstMagic, 4) != 0 || static_cast<uint8_t>(req[4]) != kWireVersion) {
     sslWriteU8(ssl, 1, shouldCancel);
     cleanup();
@@ -1383,6 +2375,8 @@ void MSWindowsFileTransferManager::handleIncomingClient(uintptr_t clientSockHand
     return;
   }
 
+  configureDataSocket(sock);
+
   if (!sslWriteU8(ssl, 0, shouldCancel)) {
     cleanup();
     return;
@@ -1407,6 +2401,14 @@ void MSWindowsFileTransferManager::handleIncomingClient(uintptr_t clientSockHand
 
   std::vector<char> chunk(kStreamChunkBytes);
   for (const auto &e : matched.entries) {
+    const DWORD entryAttrs = GetFileAttributesW(e.sourcePath.c_str());
+    if (entryAttrs == INVALID_FILE_ATTRIBUTES || (entryAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (!e.sourceRoot.empty() && hasReparsePointBetween(e.sourceRoot, e.sourcePath))) {
+      LOG_WARN("file transfer: sender rejected reparse point or missing entry %s", e.relPathUtf8.c_str());
+      cleanup();
+      return;
+    }
+
     if (!sslWriteU8(ssl, e.isDir ? 1 : 0, shouldCancel) ||
         !sslWriteU32(ssl, static_cast<uint32_t>(e.relPathUtf8.size()), shouldCancel) ||
         !sslWriteAll(ssl, e.relPathUtf8.data(), e.relPathUtf8.size(), shouldCancel) ||
@@ -1416,12 +2418,9 @@ void MSWindowsFileTransferManager::handleIncomingClient(uintptr_t clientSockHand
     }
 
     if (!e.isDir && e.fileSize > 0) {
-      HANDLE hFile = CreateFileW(
-          e.sourcePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr
-      );
+      HANDLE hFile = openRegularSourceFileNoReparse(e.sourcePath, e.sourceRoot);
       if (hFile == INVALID_HANDLE_VALUE) {
-        LOG_WARN("file transfer: sender could not open %s", e.relPathUtf8.c_str());
+        LOG_WARN("file transfer: sender could not safely open %s", e.relPathUtf8.c_str());
         cleanup();
         return;
       }
@@ -1463,7 +2462,7 @@ bool MSWindowsFileTransferManager::pullLanOfferToStaging(
 )
 {
   const auto shouldCancel = [cancelFlag, this]() {
-    return m_serverStop.load() || (cancelFlag != nullptr && cancelFlag->load());
+    return m_cancelPull.load() || (cancelFlag != nullptr && cancelFlag->load());
   };
   return pullLanOfferInternal(offer, outTopLevelPaths, shouldCancel);
 }
@@ -1474,6 +2473,14 @@ bool MSWindowsFileTransferManager::pullLanOfferInternal(
 {
   outTopLevelPaths.clear();
   if (offer.port == 0 || offer.hosts.empty()) {
+    return false;
+  }
+  const uint64_t maxTransferBytes = effectiveMaxLanTransferBytes();
+  if (offer.totalBytes > maxTransferBytes) {
+    LOG_WARN(
+        "file transfer: rejected LAN offer exceeding byte cap (%llu > %llu bytes)",
+        static_cast<unsigned long long>(offer.totalBytes), static_cast<unsigned long long>(maxTransferBytes)
+    );
     return false;
   }
   if (!ensureWinsockInitialized()) {
@@ -1600,9 +2607,17 @@ bool MSWindowsFileTransferManager::pullLanOfferInternal(
 
   auto abortTransfer = [&]() {
     cleanupConn();
-    std::error_code ec;
-    std::filesystem::remove_all(transferDir, ec);
+    removePathSafely(transferDir);
   };
+
+  if (!hasSufficientDiskSpace(transferDir, offer.totalBytes)) {
+    LOG_WARN(
+        "file transfer: insufficient free disk space for LAN transfer (%llu bytes)",
+        static_cast<unsigned long long>(offer.totalBytes)
+    );
+    abortTransfer();
+    return false;
+  }
 
   const auto startTime = std::chrono::steady_clock::now();
   uint64_t totalReceived = 0;
@@ -1626,22 +2641,47 @@ bool MSWindowsFileTransferManager::pullLanOfferInternal(
       return false;
     }
 
-    const std::filesystem::path targetPath = transferDir / safeRel;
-    std::error_code ec;
+    const std::filesystem::path safeRelPath(safeRel);
+    const std::filesystem::path targetPath = transferDir / safeRelPath;
     if (isDir != 0) {
-      if (fileSize != 0) {
-        abortTransfer();
-        return false;
-      }
-      std::filesystem::create_directories(targetPath, ec);
-      if (ec) {
+      if (fileSize != 0 || !createSubdirectoriesSafely(transferDir, safeRelPath)) {
         abortTransfer();
         return false;
       }
     } else {
-      std::filesystem::create_directories(targetPath.parent_path(), ec);
-      HANDLE hFile =
-          CreateFileW(targetPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (fileSize > maxTransferBytes || totalReceived > maxTransferBytes - fileSize) {
+        LOG_WARN(
+            "file transfer: LAN stream exceeded max transfer byte cap (%llu bytes)",
+            static_cast<unsigned long long>(maxTransferBytes)
+        );
+        abortTransfer();
+        return false;
+      }
+      if (offer.totalBytes > 0 && (fileSize > offer.totalBytes || totalReceived > offer.totalBytes - fileSize)) {
+        LOG_WARN(
+            "file transfer: LAN stream exceeded advertised offer total (%llu bytes)",
+            static_cast<unsigned long long>(offer.totalBytes)
+        );
+        abortTransfer();
+        return false;
+      }
+      if (!hasSufficientDiskSpace(transferDir, fileSize)) {
+        LOG_WARN(
+            "file transfer: insufficient free disk space for LAN entry (%llu bytes)",
+            static_cast<unsigned long long>(fileSize)
+        );
+        abortTransfer();
+        return false;
+      }
+
+      if (!createSubdirectoriesSafely(transferDir, safeRelPath.parent_path())) {
+        abortTransfer();
+        return false;
+      }
+      HANDLE hFile = CreateFileW(
+          targetPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr
+      );
       if (hFile == INVALID_HANDLE_VALUE) {
         abortTransfer();
         return false;
@@ -1900,7 +2940,7 @@ void MSWindowsFileTransferManager::handleRenderHDrop()
 
   const uint64_t expectedGen = snapshot.generation;
   const auto shouldCancel = [this, expectedGen]() {
-    return m_serverStop.load() || m_offerGeneration.load() != expectedGen;
+    return m_cancelPull.load() || m_offerGeneration.load() != expectedGen;
   };
 
   std::vector<std::wstring> topLevelPaths;
@@ -1917,36 +2957,61 @@ void MSWindowsFileTransferManager::handleRenderHDrop()
 
 std::filesystem::path MSWindowsFileTransferManager::resolveStagingRoot()
 {
-  std::filesystem::path root;
+  std::filesystem::path rootOverride;
   bool needStartupCleanup = false;
   {
     std::scoped_lock lock(m_configMutex);
     if (!m_stagingRootOverride.empty()) {
-      root = m_stagingRootOverride;
+      rootOverride = m_stagingRootOverride;
     }
     needStartupCleanup = !m_cleanedStartup;
     m_cleanedStartup = true;
   }
 
-  if (root.empty()) {
-    // Prefer %ProgramData%\Deskflow\FileTransfer so files written by the SYSTEM
-    // service inherit BUILTIN\Users:(RX) and remain readable by non-elevated Explorer.
+  ProcessSecurityContext secCtx;
+  if (!queryProcessSecurityContext(secCtx)) {
+    LOG_WARN("file transfer: failed to query process security context for staging root");
+    return {};
+  }
+
+  std::filesystem::path root;
+  if (!rootOverride.empty()) {
+    const std::wstring sddl = buildRestrictiveSddl(secCtx.isElevated, secCtx.processUserSidStr, false);
+    const std::filesystem::path normOverride = normalizeWindowsPath(rootOverride);
+    if (ensureSecureDirectory(normOverride, sddl, secCtx) && verifyDirectoryWritable(normOverride)) {
+      root = normOverride;
+    }
+  } else if (secCtx.isElevated) {
+    DWORD activeSessionId = 0xFFFFFFFFu;
+    std::wstring activeUserSidStr;
+    if (!queryActiveConsoleUserSid(activeSessionId, activeUserSidStr) && !secCtx.isSystem) {
+      activeUserSidStr = secCtx.processUserSidStr;
+    }
+
     wchar_t programDataEnv[MAX_PATH] = {};
     const DWORD envLen = GetEnvironmentVariableW(L"ProgramData", programDataEnv, MAX_PATH);
-    const std::filesystem::path programDataBase = (envLen > 0 && envLen < MAX_PATH)
-                                                      ? std::filesystem::path(programDataEnv)
-                                                      : std::filesystem::path(L"C:\\ProgramData");
-    const std::filesystem::path programDataDir = programDataBase / L"Deskflow" / L"FileTransfer";
-    std::error_code ec;
-    std::filesystem::create_directories(programDataDir, ec);
-    if (!ec) {
-      const std::filesystem::path probe = programDataDir / L".write_probe";
-      HANDLE hProbe =
-          CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
-      if (hProbe != INVALID_HANDLE_VALUE) {
-        CloseHandle(hProbe);
-        DeleteFileW(probe.c_str());
-        root = programDataDir;
+    const std::filesystem::path programDataBase = normalizeWindowsPath(
+        (envLen > 0 && envLen < MAX_PATH) ? std::filesystem::path(programDataEnv)
+                                          : std::filesystem::path(L"C:\\ProgramData")
+    );
+
+    const std::filesystem::path deskflowSystemDir = programDataBase / L"Deskflow";
+    const std::filesystem::path baseTransferDir = deskflowSystemDir / L"FileTransfer";
+    if (!hasReparsePointInPath(baseTransferDir) && ensureParentDirectoriesNoReparse(deskflowSystemDir) &&
+        verifyDirectoryOwnerAndNotReparse(deskflowSystemDir, secCtx)) {
+      if (activeSessionId != 0xFFFFFFFFu) {
+        const std::wstring baseSddl = buildRestrictiveSddl(true, activeUserSidStr, true);
+        const std::wstring sessionSddl = buildRestrictiveSddl(true, activeUserSidStr, false);
+        const std::filesystem::path sessionDir = baseTransferDir / (L"session_" + std::to_wstring(activeSessionId));
+        if (ensureSecureDirectory(baseTransferDir, baseSddl, secCtx) &&
+            ensureSecureDirectory(sessionDir, sessionSddl, secCtx) && verifyDirectoryWritable(sessionDir)) {
+          root = sessionDir;
+        }
+      } else {
+        const std::wstring dirSddl = buildRestrictiveSddl(true, activeUserSidStr, false);
+        if (ensureSecureDirectory(baseTransferDir, dirSddl, secCtx) && verifyDirectoryWritable(baseTransferDir)) {
+          root = baseTransferDir;
+        }
       }
     }
 
@@ -1954,13 +3019,38 @@ std::filesystem::path MSWindowsFileTransferManager::resolveStagingRoot()
       wchar_t tempPath[MAX_PATH] = {};
       const DWORD len = GetTempPathW(MAX_PATH, tempPath);
       if (len > 0 && len < MAX_PATH) {
-        root = std::filesystem::path(tempPath) / L"DeskflowFileTransfer";
-        std::filesystem::create_directories(root, ec);
+        const std::filesystem::path fallbackDir =
+            normalizeWindowsPath(std::filesystem::path(tempPath) / L"DeskflowFileTransfer");
+        const std::wstring fallbackSddl = buildRestrictiveSddl(true, activeUserSidStr, false);
+        if (ensureSecureDirectory(fallbackDir, fallbackSddl, secCtx) && verifyDirectoryWritable(fallbackDir)) {
+          root = fallbackDir;
+        }
       }
     }
   } else {
-    std::error_code ec;
-    std::filesystem::create_directories(root, ec);
+    const std::wstring userSddl = buildRestrictiveSddl(false, secCtx.processUserSidStr, false);
+
+    wchar_t localAppData[MAX_PATH] = {};
+    const DWORD appDataLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    if (appDataLen > 0 && appDataLen < MAX_PATH) {
+      const std::filesystem::path appDataDir =
+          normalizeWindowsPath(std::filesystem::path(localAppData) / L"Deskflow" / L"FileTransfer");
+      if (ensureSecureDirectory(appDataDir, userSddl, secCtx) && verifyDirectoryWritable(appDataDir)) {
+        root = appDataDir;
+      }
+    }
+
+    if (root.empty()) {
+      wchar_t tempPath[MAX_PATH] = {};
+      const DWORD len = GetTempPathW(MAX_PATH, tempPath);
+      if (len > 0 && len < MAX_PATH) {
+        const std::filesystem::path fallbackDir =
+            normalizeWindowsPath(std::filesystem::path(tempPath) / L"DeskflowFileTransfer");
+        if (ensureSecureDirectory(fallbackDir, userSddl, secCtx) && verifyDirectoryWritable(fallbackDir)) {
+          root = fallbackDir;
+        }
+      }
+    }
   }
 
   if (!root.empty() && needStartupCleanup) {
@@ -1978,14 +3068,23 @@ std::filesystem::path MSWindowsFileTransferManager::createTransferDirectory()
 
   cleanupOldTransfers(root, false);
 
-  const uint64_t id = m_transferCounter.fetch_add(1) + 1;
-  const auto nowTicks = std::chrono::steady_clock::now().time_since_epoch().count();
-  const std::wstring dirName = L"tx_" + std::to_wstring(nowTicks) + L"_" + std::to_wstring(id);
+  std::array<uint8_t, 16> rnd = {};
+  if (RAND_bytes(rnd.data(), static_cast<int>(rnd.size())) != 1) {
+    LOG_WARN("file transfer: RAND_bytes failed while creating transfer directory");
+    return {};
+  }
+
+  const std::wstring dirName = L"tx_" + bytesToHexWide(rnd.data(), rnd.size());
   const std::filesystem::path transferDir = root / dirName;
 
-  std::error_code ec;
-  std::filesystem::create_directories(transferDir, ec);
-  if (ec) {
+  if (!CreateDirectoryW(transferDir.c_str(), nullptr)) {
+    LOG_WARN("file transfer: failed to create unique transfer directory (err=%lu)", GetLastError());
+    return {};
+  }
+
+  const DWORD attrs = GetFileAttributesW(transferDir.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
     return {};
   }
   return transferDir;
@@ -1993,47 +3092,75 @@ std::filesystem::path MSWindowsFileTransferManager::createTransferDirectory()
 
 void MSWindowsFileTransferManager::cleanupOldTransfers(const std::filesystem::path &root, bool removeAll)
 {
-  std::error_code ec;
-  if (!std::filesystem::exists(root, ec)) {
+  const DWORD rootAttrs = GetFileAttributesW(root.c_str());
+  if (rootAttrs == INVALID_FILE_ATTRIBUTES || (rootAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (rootAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
     return;
   }
 
   struct DirInfo
   {
     std::filesystem::path path;
-    std::filesystem::file_time_type mtime;
+    uint64_t mtime = 0;
   };
   std::vector<DirInfo> dirs;
 
-  for (const auto &entry : std::filesystem::directory_iterator(root, ec)) {
-    std::error_code itemEc;
-    if (!entry.is_directory(itemEc) || itemEc) {
+  const std::wstring pattern = (root / L"*").wstring();
+  WIN32_FIND_DATAW ffd = {};
+  HANDLE hFind = FindFirstFileW(pattern.c_str(), &ffd);
+  if (hFind == INVALID_HANDLE_VALUE) {
+    return;
+  }
+
+  do {
+    if (std::wcscmp(ffd.cFileName, L".") == 0 || std::wcscmp(ffd.cFileName, L"..") == 0) {
       continue;
     }
-    const auto mtime = entry.last_write_time(itemEc);
-    if (!itemEc) {
-      dirs.push_back(DirInfo{entry.path(), mtime});
+    const std::filesystem::path childPath = root / ffd.cFileName;
+    const DWORD childAttrs = GetFileAttributesW(childPath.c_str());
+    if (childAttrs == INVALID_FILE_ATTRIBUTES) {
+      continue;
     }
-  }
+    const bool isReparse =
+        (childAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (isReparse) {
+      // Unlink unexpected reparse points without traversing into their targets
+      removePathSafely(childPath);
+      continue;
+    }
+    if ((childAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+      continue;
+    }
+    ULARGE_INTEGER mtime = {};
+    mtime.LowPart = ffd.ftLastWriteTime.dwLowDateTime;
+    mtime.HighPart = ffd.ftLastWriteTime.dwHighDateTime;
+    dirs.push_back(DirInfo{childPath, mtime.QuadPart});
+  } while (FindNextFileW(hFind, &ffd));
+  FindClose(hFind);
 
   if (removeAll) {
     for (const auto &d : dirs) {
-      std::error_code rmEc;
-      std::filesystem::remove_all(d.path, rmEc);
+      removePathSafely(d.path);
     }
     return;
   }
 
   // Sort newest first; keep at most kMaxKeepTransferDirs recent directories and prune stale ones
   std::sort(dirs.begin(), dirs.end(), [](const DirInfo &a, const DirInfo &b) { return a.mtime > b.mtime; });
-  const auto nowFileTime = std::filesystem::file_time_type::clock::now();
+
+  FILETIME nowFt = {};
+  GetSystemTimeAsFileTime(&nowFt);
+  ULARGE_INTEGER nowTicks = {};
+  nowTicks.LowPart = nowFt.dwLowDateTime;
+  nowTicks.HighPart = nowFt.dwHighDateTime;
+  const uint64_t staleTicks =
+      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(kStaleTransferAge).count()) * 10000000ULL;
 
   for (size_t i = 0; i < dirs.size(); ++i) {
     const bool tooMany = i >= kMaxKeepTransferDirs;
-    const bool tooOld = (nowFileTime - dirs[i].mtime) > kStaleTransferAge;
+    const bool tooOld = (nowTicks.QuadPart > dirs[i].mtime) && ((nowTicks.QuadPart - dirs[i].mtime) > staleTicks);
     if (tooMany || tooOld) {
-      std::error_code rmEc;
-      std::filesystem::remove_all(dirs[i].path, rmEc);
+      removePathSafely(dirs[i].path);
     }
   }
 }

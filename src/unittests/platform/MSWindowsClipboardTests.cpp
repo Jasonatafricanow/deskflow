@@ -25,6 +25,7 @@
 #include <QBuffer>
 #include <QByteArray>
 #include <QImage>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <QtEndian>
 
@@ -40,10 +41,68 @@
 
 #include <openssl/ssl.h>
 
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
+
+namespace {
+
+uint32_t computePngCrc32(const uint8_t *data, size_t len)
+{
+  uint32_t crc = 0xFFFFFFFFu;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= static_cast<uint32_t>(data[i]);
+    for (int bit = 0; bit < 8; ++bit) {
+      crc = (crc & 1u) != 0 ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+    }
+  }
+  return crc ^ 0xFFFFFFFFu;
+}
+
+std::string buildPngWithDeclaredDimensions(uint32_t width, uint32_t height)
+{
+  QImage img(1, 1, QImage::Format_RGB32);
+  img.fill(QColor(0x10, 0x20, 0x30));
+  QByteArray pngBytes;
+  QBuffer buf(&pngBytes);
+  if (!buf.open(QIODevice::WriteOnly) || !img.save(&buf, "PNG", 80)) {
+    return {};
+  }
+  std::string png(pngBytes.constData(), static_cast<size_t>(pngBytes.size()));
+  if (png.size() < 33) {
+    return {};
+  }
+  auto *raw = reinterpret_cast<uint8_t *>(png.data());
+  qToBigEndian<quint32>(width, raw + 16);
+  qToBigEndian<quint32>(height, raw + 20);
+  const uint32_t crc = computePngCrc32(raw + 12, 17);
+  qToBigEndian<quint32>(crc, raw + 29);
+  return png;
+}
+
+HGLOBAL allocHGlobalFromBytes(const void *data, size_t len)
+{
+  HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, len);
+  if (hMem == nullptr) {
+    return nullptr;
+  }
+  void *ptr = GlobalLock(hMem);
+  if (ptr == nullptr) {
+    GlobalFree(hMem);
+    return nullptr;
+  }
+  if (len > 0) {
+    std::memcpy(ptr, data, len);
+  }
+  GlobalUnlock(hMem);
+  return hMem;
+}
+
+} // namespace
 
 void MSWindowsClipboardTests::initTestCase()
 {
@@ -60,6 +119,7 @@ void MSWindowsClipboardTests::cleanupTestCase()
   auto &mgr = MSWindowsFileTransferManager::instance();
   mgr.shutdown();
   mgr.setInlineThresholdOverrideForTests(0);
+  mgr.setMaxLanTransferBytesForTests(0);
   mgr.setIncludeLoopbackForTests(false);
   mgr.setStagingRootForTests({});
   initTestCase();
@@ -303,6 +363,69 @@ void MSWindowsClipboardTests::pngDibRoundTrip()
   QCOMPARE(decoded.pixelColor(63, 63), QColor(0x20, 0x40, 0x60));
 }
 
+void MSWindowsClipboardTests::pngToDibRejectsDecompressionBomb()
+{
+  // 10000x10000 RGBA = 400 MiB > 128 MiB decoded budget (even though <= 16384 per side)
+  const std::string budgetBomb = buildPngWithDeclaredDimensions(10000, 10000);
+  QVERIFY(MSWindowsClipboardPNGConverter::isPngData(budgetBomb));
+  QVERIFY(MSWindowsClipboardPNGConverter::pngToDibHandle(budgetBomb) == nullptr);
+
+  // Dimension exceeding kMaxImageDimension (16384)
+  const std::string dimBomb = buildPngWithDeclaredDimensions(20000, 1);
+  QVERIFY(MSWindowsClipboardPNGConverter::isPngData(dimBomb));
+  QVERIFY(MSWindowsClipboardPNGConverter::pngToDibHandle(dimBomb) == nullptr);
+}
+
+void MSWindowsClipboardTests::dibToPngRejectsMalformedDib()
+{
+  // Truncated DIB smaller than sizeof(BITMAPINFOHEADER) must never reach BitmapConverter fallback
+  const char tiny[12] = {0};
+  HGLOBAL hTiny = allocHGlobalFromBytes(tiny, sizeof(tiny));
+  QVERIFY(hTiny != nullptr);
+  QVERIFY(MSWindowsClipboardPNGConverter::dibHandleToPng(hTiny).empty());
+  GlobalFree(hTiny);
+
+  // Oversized dimensions (10000x10000x4 > 128 MiB) must be rejected
+  BITMAPINFOHEADER oversized = {};
+  oversized.biSize = sizeof(BITMAPINFOHEADER);
+  oversized.biWidth = 10000;
+  oversized.biHeight = 10000;
+  oversized.biPlanes = 1;
+  oversized.biBitCount = 32;
+  oversized.biCompression = BI_RGB;
+  HGLOBAL hOversized = allocHGlobalFromBytes(&oversized, sizeof(oversized));
+  QVERIFY(hOversized != nullptr);
+  QVERIFY(MSWindowsClipboardPNGConverter::dibHandleToPng(hOversized).empty());
+  GlobalFree(hOversized);
+
+  // Invalid biHeight == INT_MIN and invalid biBitCount must be rejected
+  BITMAPINFOHEADER badHeader = {};
+  badHeader.biSize = sizeof(BITMAPINFOHEADER);
+  badHeader.biWidth = 4;
+  badHeader.biHeight = std::numeric_limits<LONG>::min();
+  badHeader.biPlanes = 1;
+  badHeader.biBitCount = 8;
+  badHeader.biCompression = BI_RGB;
+  HGLOBAL hMinHeight = allocHGlobalFromBytes(&badHeader, sizeof(badHeader));
+  QVERIFY(hMinHeight != nullptr);
+  QVERIFY(MSWindowsClipboardPNGConverter::dibHandleToPng(hMinHeight).empty());
+  GlobalFree(hMinHeight);
+
+  badHeader.biHeight = 4;
+  badHeader.biBitCount = 64;
+  HGLOBAL hBadBpp = allocHGlobalFromBytes(&badHeader, sizeof(badHeader));
+  QVERIFY(hBadBpp != nullptr);
+  QVERIFY(MSWindowsClipboardPNGConverter::dibHandleToPng(hBadBpp).empty());
+  GlobalFree(hBadBpp);
+
+  badHeader.biBitCount = 8;
+  badHeader.biClrUsed = 9999;
+  HGLOBAL hBadClr = allocHGlobalFromBytes(&badHeader, sizeof(badHeader));
+  QVERIFY(hBadClr != nullptr);
+  QVERIFY(MSWindowsClipboardPNGConverter::dibHandleToPng(hBadClr).empty());
+  GlobalFree(hBadClr);
+}
+
 void MSWindowsClipboardTests::prefersPngOverRawBitmap()
 {
   QImage img(2, 2, QImage::Format_RGB32);
@@ -345,6 +468,98 @@ void MSWindowsClipboardTests::fileTransferSanitizesPaths()
   QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("folder/NUL.txt", safe));
   QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("folder/COM1", safe));
   QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("bad:name.txt", safe));
+
+  // Trailing whitespace before dot, COM0/LPT0, CONIN$/CONOUT$, and superscript digits must be rejected
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("CON .txt", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("folder/NUL   .bin", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("AUX\xC2\xA0.txt", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("PRN\xE3\x80\x80.log", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("COM0", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("folder/LPT0.txt", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("CONIN$", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("folder/conout$.txt", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("COM\xC2\xB9", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("COM\xC2\xB2.txt", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("COM\xC2\xB3", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("LPT\xC2\xB9", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("LPT\xC2\xB2.log", safe));
+  QVERIFY(!MSWindowsFileTransferManager::sanitizeRelativePath("LPT\xC2\xB3", safe));
+}
+
+void MSWindowsClipboardTests::fileTransferRejectsNtfsJunctionsAndReparsePoints()
+{
+  QTemporaryDir srcDir;
+  QTemporaryDir secretDir;
+  QTemporaryDir stageDir;
+  QVERIFY(srcDir.isValid());
+  QVERIFY(secretDir.isValid());
+  QVERIFY(stageDir.isValid());
+
+  const std::filesystem::path srcRoot = std::filesystem::path(srcDir.path().toStdWString()).make_preferred();
+  const std::filesystem::path secretRoot = std::filesystem::path(secretDir.path().toStdWString()).make_preferred();
+  const std::filesystem::path stageRoot = std::filesystem::path(stageDir.path().toStdWString()).make_preferred();
+
+  const std::filesystem::path folder = srcRoot / L"shared_folder";
+  const std::filesystem::path goodFile = folder / L"good.txt";
+  const std::filesystem::path secretFile = secretRoot / L"secret.txt";
+  std::filesystem::create_directories(folder);
+  {
+    std::ofstream out(goodFile, std::ios::binary);
+    out << "safe content";
+  }
+  {
+    std::ofstream out(secretFile, std::ios::binary);
+    out << "top secret";
+  }
+
+  // Create an unprivileged NTFS junction inside the shared folder pointing to secretRoot
+  const std::filesystem::path junctionPath = (folder / L"evil_junction").make_preferred();
+  const int mklinkRc = QProcess::execute(
+      QStringLiteral("cmd.exe"),
+      {QStringLiteral("/C"), QStringLiteral("mklink"), QStringLiteral("/J"),
+       QString::fromStdWString(junctionPath.wstring()), QString::fromStdWString(secretRoot.wstring())}
+  );
+  QCOMPARE(mklinkRc, 0);
+  const DWORD jAttrs = GetFileAttributesW(junctionPath.c_str());
+  QVERIFY(jAttrs != INVALID_FILE_ATTRIBUTES && (jAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+
+  auto &mgr = MSWindowsFileTransferManager::instance();
+  mgr.setStagingRootForTests(stageRoot);
+  mgr.setInlineThresholdOverrideForTests(1024 * 1024);
+
+  const std::string payload = mgr.serializeFromPaths({folder.wstring()});
+  QVERIFY(MSWindowsFileTransferManager::isInlinePayload(payload));
+
+  std::vector<std::wstring> extractedTop;
+  QVERIFY(mgr.extractInlinePayload(payload, extractedTop));
+  QCOMPARE(extractedTop.size(), static_cast<size_t>(1));
+
+  const std::filesystem::path extractedFolder(extractedTop[0]);
+  QVERIFY(std::filesystem::is_regular_file(extractedFolder / L"good.txt"));
+  QVERIFY(!std::filesystem::exists(extractedFolder / L"evil_junction"));
+  QVERIFY(!std::filesystem::exists(extractedFolder / L"evil_junction" / L"secret.txt"));
+
+  // Verify cleanupOldTransfers unlinks junctions inside staging without deleting junction targets
+  const std::filesystem::path staleDir = (stageRoot / L"tx_stale_test").make_preferred();
+  std::filesystem::create_directories(staleDir);
+  const std::filesystem::path stagedJunction = (staleDir / L"staged_junc").make_preferred();
+  const int mklinkStageRc = QProcess::execute(
+      QStringLiteral("cmd.exe"),
+      {QStringLiteral("/C"), QStringLiteral("mklink"), QStringLiteral("/J"),
+       QString::fromStdWString(stagedJunction.wstring()), QString::fromStdWString(secretRoot.wstring())}
+  );
+  QCOMPARE(mklinkStageRc, 0);
+  std::filesystem::last_write_time(staleDir, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+
+  // Trigger cleanupOldTransfers via inline extraction; staleDir must be safely removed without harming secretFile
+  std::vector<std::wstring> paths;
+  QVERIFY(mgr.extractInlinePayload(payload, paths));
+  QVERIFY(!std::filesystem::exists(staleDir));
+  QVERIFY(std::filesystem::is_regular_file(secretFile));
+
+  // Clean up test junction before QTemporaryDir destructors run
+  RemoveDirectoryW(junctionPath.c_str());
+  mgr.setInlineThresholdOverrideForTests(0);
 }
 
 void MSWindowsClipboardTests::fileTransferInlineRoundTrip()
@@ -550,6 +765,199 @@ void MSWindowsClipboardTests::fileTransferLanTlsRejectsTls12()
     SSL_shutdown(ssl.get());
   }
 
+  mgr.setInlineThresholdOverrideForTests(0);
+  mgr.setIncludeLoopbackForTests(false);
+}
+
+void MSWindowsClipboardTests::fileTransferEnforcesLanByteCap()
+{
+  QTemporaryDir srcDir;
+  QTemporaryDir stageDir;
+  QVERIFY(srcDir.isValid());
+  QVERIFY(stageDir.isValid());
+
+  const std::filesystem::path srcRoot = std::filesystem::path(srcDir.path().toStdWString());
+  const std::filesystem::path stageRoot = std::filesystem::path(stageDir.path().toStdWString());
+  const std::filesystem::path bigFile = srcRoot / L"capped_sample.bin";
+  {
+    std::ofstream out(bigFile, std::ios::binary);
+    const std::string data(64 * 1024, 'C');
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+  }
+
+  auto &mgr = MSWindowsFileTransferManager::instance();
+  mgr.setStagingRootForTests(stageRoot);
+  mgr.setInlineThresholdOverrideForTests(1024);
+  mgr.setIncludeLoopbackForTests(true);
+
+  const std::string payload = mgr.serializeFromPaths({bigFile.wstring()});
+  MSWindowsFileTransferManager::LanOffer offer;
+  QVERIFY(MSWindowsFileTransferManager::parseLanRefPayload(payload, offer));
+  QCOMPARE(offer.totalBytes, static_cast<uint64_t>(64 * 1024));
+
+  // Cap below offer size must reject immediately
+  mgr.setMaxLanTransferBytesForTests(16 * 1024);
+  std::vector<std::wstring> pulledPaths;
+  QVERIFY(!mgr.pullLanOfferToStaging(offer, pulledPaths));
+  QVERIFY(pulledPaths.empty());
+
+  // Offer claiming smaller totalBytes than actual stream must abort and clean up staging dir
+  mgr.setMaxLanTransferBytesForTests(0);
+  MSWindowsFileTransferManager::LanOffer tamperedOffer = offer;
+  tamperedOffer.totalBytes = 1024;
+  QVERIFY(!mgr.pullLanOfferToStaging(tamperedOffer, pulledPaths));
+  QVERIFY(pulledPaths.empty());
+
+  size_t remainingEntries = 0;
+  for (const auto &entry : std::filesystem::directory_iterator(stageRoot)) {
+    (void)entry;
+    ++remainingEntries;
+  }
+  QCOMPARE(remainingEntries, static_cast<size_t>(0));
+
+  mgr.clearOutgoingOffers();
+  mgr.setInlineThresholdOverrideForTests(0);
+  mgr.setMaxLanTransferBytesForTests(0);
+  mgr.setIncludeLoopbackForTests(false);
+}
+
+void MSWindowsClipboardTests::fileTransferRevokesOutgoingOffersAndStopsServer()
+{
+  QTemporaryDir srcDir;
+  QTemporaryDir stageDir;
+  QVERIFY(srcDir.isValid());
+  QVERIFY(stageDir.isValid());
+
+  const std::filesystem::path srcRoot = std::filesystem::path(srcDir.path().toStdWString());
+  const std::filesystem::path stageRoot = std::filesystem::path(stageDir.path().toStdWString());
+  const std::filesystem::path file1 = srcRoot / L"first_lan.bin";
+  const std::filesystem::path file2 = srcRoot / L"second_lan.bin";
+  const std::filesystem::path smallFile = srcRoot / L"tiny.txt";
+  {
+    std::ofstream out(file1, std::ios::binary);
+    out << std::string(4096, 'A');
+  }
+  {
+    std::ofstream out(file2, std::ios::binary);
+    out << std::string(4096, 'B');
+  }
+  {
+    std::ofstream out(smallFile, std::ios::binary);
+    out << "tiny";
+  }
+
+  auto &mgr = MSWindowsFileTransferManager::instance();
+  mgr.setStagingRootForTests(stageRoot);
+  mgr.setInlineThresholdOverrideForTests(1024);
+  mgr.setIncludeLoopbackForTests(true);
+
+  const std::string payload1 = mgr.publishOutgoingFiles({file1.wstring()});
+  MSWindowsFileTransferManager::LanOffer offer1;
+  QVERIFY(MSWindowsFileTransferManager::parseLanRefPayload(payload1, offer1));
+  QVERIFY(mgr.hasActiveOutgoingOffers());
+  QVERIFY(mgr.isTlsServerRunning());
+
+  // Publishing a new LAN file must immediately revoke offer1
+  const std::string payload2 = mgr.publishOutgoingFiles({file2.wstring()});
+  MSWindowsFileTransferManager::LanOffer offer2;
+  QVERIFY(MSWindowsFileTransferManager::parseLanRefPayload(payload2, offer2));
+  std::vector<std::wstring> paths;
+  QVERIFY(!mgr.pullLanOfferToStaging(offer1, paths));
+  QVERIFY(mgr.pullLanOfferToStaging(offer2, paths));
+
+  // Publishing a small inline file must revoke prior LAN offers and stop the listener
+  const std::string inlinePayload = mgr.publishOutgoingFiles({smallFile.wstring()});
+  QVERIFY(MSWindowsFileTransferManager::isInlinePayload(inlinePayload));
+  QVERIFY(!mgr.hasActiveOutgoingOffers());
+  QVERIFY(!mgr.isTlsServerRunning());
+
+  // Explicit clearOutgoingOffers must revoke and stop listener
+  const std::string payload3 = mgr.publishOutgoingFiles({file1.wstring()});
+  QVERIFY(MSWindowsFileTransferManager::isLanRefPayload(payload3));
+  QVERIFY(mgr.isTlsServerRunning());
+  mgr.clearOutgoingOffers();
+  QVERIFY(!mgr.hasActiveOutgoingOffers());
+  QVERIFY(!mgr.isTlsServerRunning());
+
+  mgr.setInlineThresholdOverrideForTests(0);
+  mgr.setIncludeLoopbackForTests(false);
+}
+
+void MSWindowsClipboardTests::fileTransferEnforcesPerIpLimitAndCleanShutdown()
+{
+  QTemporaryDir srcDir;
+  QTemporaryDir stageDir;
+  QVERIFY(srcDir.isValid());
+  QVERIFY(stageDir.isValid());
+
+  const std::filesystem::path srcRoot = std::filesystem::path(srcDir.path().toStdWString());
+  const std::filesystem::path stageRoot = std::filesystem::path(stageDir.path().toStdWString());
+  const std::filesystem::path probeFile = srcRoot / L"slowloris_probe.bin";
+  {
+    std::ofstream out(probeFile, std::ios::binary);
+    out << std::string(4096, 'S');
+  }
+
+  auto &mgr = MSWindowsFileTransferManager::instance();
+  mgr.setStagingRootForTests(stageRoot);
+  mgr.setInlineThresholdOverrideForTests(1024);
+  mgr.setIncludeLoopbackForTests(true);
+
+  const std::string payload = mgr.publishOutgoingFiles({probeFile.wstring()});
+  MSWindowsFileTransferManager::LanOffer offer;
+  QVERIFY(MSWindowsFileTransferManager::parseLanRefPayload(payload, offer));
+  QVERIFY(offer.port != 0);
+
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(offer.port);
+  QVERIFY(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+
+  auto openIdleSocket = [&]() -> SOCKET {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+      return INVALID_SOCKET;
+    }
+    const DWORD timeoutMs = 2000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+    if (connect(s, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
+      closesocket(s);
+      return INVALID_SOCKET;
+    }
+    return s;
+  };
+
+  WSADATA wsaData = {};
+  QCOMPARE(WSAStartup(MAKEWORD(2, 2), &wsaData), 0);
+
+  // Occupy both per-IP slots from 127.0.0.1 with idle Slowloris sockets
+  SOCKET s1 = openIdleSocket();
+  SOCKET s2 = openIdleSocket();
+  QVERIFY(s1 != INVALID_SOCKET);
+  QVERIFY(s2 != INVALID_SOCKET);
+  Sleep(150);
+
+  // A 3rd concurrent connection from the same IP must be rejected/closed immediately
+  SOCKET s3 = openIdleSocket();
+  if (s3 != INVALID_SOCKET) {
+    char ch = 0;
+    const int n = recv(s3, &ch, 1, 0);
+    QVERIFY(n <= 0);
+    closesocket(s3);
+  }
+
+  // shutdown() while idle workers are blocked in TLS handshake must wake & join them promptly without UAF
+  const auto stopStart = std::chrono::steady_clock::now();
+  mgr.shutdown();
+  const auto elapsedMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - stopStart).count();
+  QVERIFY(elapsedMs < 2000);
+  QVERIFY(!mgr.isTlsServerRunning());
+
+  closesocket(s1);
+  closesocket(s2);
+  WSACleanup();
   mgr.setInlineThresholdOverrideForTests(0);
   mgr.setIncludeLoopbackForTests(false);
 }

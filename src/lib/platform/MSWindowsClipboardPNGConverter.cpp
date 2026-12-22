@@ -12,8 +12,11 @@
 #include <QBuffer>
 #include <QByteArray>
 #include <QImage>
+#include <QImageReader>
+#include <QSize>
 #include <QtEndian>
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -23,10 +26,92 @@ namespace {
 
 constexpr unsigned char kPngSignature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
 constexpr int kMaxImageDimension = 16384;
+constexpr uint64_t kMaxDecodedImageBytes = 128ULL * 1024 * 1024;
 // Qt6 maps PNG quality to zlib level via ((100 - quality) * 9) / 91.
 // quality=90 yields 90/91 == 0 (uncompressed!), whereas quality=80 yields
 // 180/91 == 1 (Z_BEST_SPEED), shrinking 30 MB screenshots to ~1-2 MB quickly.
 constexpr int kFastPngQuality = 80;
+
+bool isValidImageDimensions(int width, int height)
+{
+  if (width <= 0 || height <= 0 || width > kMaxImageDimension || height > kMaxImageDimension) {
+    return false;
+  }
+  const uint64_t decodedBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+  return decodedBytes <= kMaxDecodedImageBytes;
+}
+
+bool isSafeFallbackDib(const uint8_t *raw, size_t rawSize)
+{
+  if (raw == nullptr || rawSize < sizeof(BITMAPINFOHEADER)) {
+    return false;
+  }
+
+  BITMAPINFOHEADER header{};
+  std::memcpy(&header, raw, sizeof(header));
+  if (header.biSize < sizeof(BITMAPINFOHEADER) || header.biSize > rawSize) {
+    return false;
+  }
+  if (header.biPlanes != 1 || header.biWidth <= 0 || header.biHeight == 0) {
+    return false;
+  }
+
+  const int64_t width64 = static_cast<int64_t>(header.biWidth);
+  const int64_t height64 = std::abs(static_cast<int64_t>(header.biHeight));
+  if (width64 > kMaxImageDimension || height64 <= 0 || height64 > kMaxImageDimension) {
+    return false;
+  }
+  if (!isValidImageDimensions(static_cast<int>(width64), static_cast<int>(height64))) {
+    return false;
+  }
+
+  const uint16_t bpp = header.biBitCount;
+  if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) {
+    return false;
+  }
+
+  const DWORD comp = header.biCompression;
+  if (comp != BI_RGB && comp != BI_BITFIELDS && comp != BI_RLE8 && comp != BI_RLE4) {
+    return false;
+  }
+  if (comp == BI_BITFIELDS && bpp != 16 && bpp != 32) {
+    return false;
+  }
+  if (comp == BI_RLE8 && bpp != 8) {
+    return false;
+  }
+  if (comp == BI_RLE4 && bpp != 4) {
+    return false;
+  }
+
+  uint64_t pixelOffset = header.biSize;
+  if (bpp >= 16) {
+    if (comp == BI_BITFIELDS && (bpp == 16 || bpp == 32)) {
+      pixelOffset += 3ULL * sizeof(DWORD);
+    }
+  } else {
+    const uint64_t maxColors = 1ULL << bpp;
+    if (header.biClrUsed > maxColors) {
+      return false;
+    }
+    const uint64_t colorCount = (header.biClrUsed != 0) ? static_cast<uint64_t>(header.biClrUsed) : maxColors;
+    pixelOffset += colorCount * sizeof(RGBQUAD);
+  }
+  if (pixelOffset > rawSize) {
+    return false;
+  }
+
+  if (comp == BI_RGB || comp == BI_BITFIELDS) {
+    const uint64_t bitsPerRow = static_cast<uint64_t>(width64) * static_cast<uint64_t>(bpp);
+    const uint64_t rowBytes = ((bitsPerRow + 31ULL) / 32ULL) * 4ULL;
+    const uint64_t requiredPixelBytes = rowBytes * static_cast<uint64_t>(height64);
+    if (requiredPixelBytes > static_cast<uint64_t>(rawSize) - pixelOffset) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 bool tryCopyStandardDibToImage(const uint8_t *raw, size_t rawSize, QImage &outImage)
 {
@@ -46,6 +131,9 @@ bool tryCopyStandardDibToImage(const uint8_t *raw, size_t rawSize, QImage &outIm
     return false;
   }
   const int height = static_cast<int>(height64);
+  if (!isValidImageDimensions(width, height)) {
+    return false;
+  }
   const bool topDown = (header.biHeight < 0);
 
   size_t pixelOffset = header.biSize;
@@ -206,13 +294,21 @@ std::string MSWindowsClipboardPNGConverter::dibHandleToPng(HANDLE dibData)
 
   QImage image;
   size_t rawDibSize = 0;
+  bool allowFallback = false;
   if (const void *locked = GlobalLock(dibData); locked != nullptr) {
     rawDibSize = GlobalSize(dibData);
-    tryCopyStandardDibToImage(static_cast<const uint8_t *>(locked), rawDibSize, image);
+    const auto *rawBytes = static_cast<const uint8_t *>(locked);
+    if (!tryCopyStandardDibToImage(rawBytes, rawDibSize, image)) {
+      allowFallback = isSafeFallbackDib(rawBytes, rawDibSize);
+    }
     GlobalUnlock(dibData);
   }
 
   if (image.isNull()) {
+    if (!allowFallback) {
+      LOG_WARN("rejected malformed or oversized clipboard CF_DIB (%zu bytes)", rawDibSize);
+      return {};
+    }
     MSWindowsClipboardBitmapConverter bitmapConverter;
     const std::string dib = bitmapConverter.toIClipboard(dibData);
     rawDibSize = dib.size();
@@ -239,15 +335,31 @@ HANDLE MSWindowsClipboardPNGConverter::pngToDibHandle(const std::string &pngData
     return nullptr;
   }
 
-  QImage decoded;
-  if (!decoded.loadFromData(reinterpret_cast<const uchar *>(pngData.data()), static_cast<int>(pngData.size()), "PNG")) {
+  QByteArray rawBytes = QByteArray::fromRawData(pngData.data(), static_cast<qsizetype>(pngData.size()));
+  QBuffer buffer(&rawBytes);
+  if (!buffer.open(QIODevice::ReadOnly)) {
+    return nullptr;
+  }
+
+  QImageReader reader(&buffer, "PNG");
+  const QSize declaredSize = reader.size();
+  if (!declaredSize.isValid() || !isValidImageDimensions(declaredSize.width(), declaredSize.height())) {
+    LOG_WARN(
+        "rejected clipboard PNG with invalid or excessive dimensions (%dx%d)", declaredSize.width(),
+        declaredSize.height()
+    );
+    return nullptr;
+  }
+
+  const QImage decoded = reader.read();
+  if (decoded.isNull()) {
     LOG_WARN("failed to decode clipboard PNG to DIB");
     return nullptr;
   }
 
   const int width = decoded.width();
   const int height = decoded.height();
-  if (width <= 0 || height <= 0 || width > kMaxImageDimension || height > kMaxImageDimension) {
+  if (!isValidImageDimensions(width, height)) {
     return nullptr;
   }
 

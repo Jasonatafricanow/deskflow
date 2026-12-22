@@ -339,6 +339,9 @@ bool MSWindowsComputer::setClipboard(ClipboardID id, const IClipboard *src)
   m_delayedPng.clear();
   m_delayedPng.shrink_to_fit();
 
+  // Remote peer is overwriting or clearing the clipboard; revoke any local outgoing LAN offers.
+  MSWindowsFileTransferManager::instance().clearOutgoingOffers();
+
   if (src != nullptr && src->open(0)) {
     const bool hasFileList = src->has(IClipboard::Format::FileList);
     std::string filePayload;
@@ -390,6 +393,7 @@ void MSWindowsComputer::checkClipboards()
   if (m_ownClipboard && !MSWindowsClipboard::isOwnedByDeskflow()) {
     LOG_DEBUG("clipboard changed: lost ownership and no notification received");
     m_ownClipboard = false;
+    MSWindowsFileTransferManager::instance().clearOutgoingOffers();
     sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
   }
 }
@@ -478,6 +482,9 @@ bool MSWindowsComputer::getClipboard(ClipboardID id, IClipboard *dst) const
   }
 
   MSWindowsClipboard src(m_window);
+  if (!IsClipboardFormatAvailable(CF_HDROP)) {
+    MSWindowsFileTransferManager::instance().clearOutgoingOffers();
+  }
   return Clipboard::copy(dst, &src, seq);
 }
 
@@ -1442,6 +1449,7 @@ void MSWindowsComputer::onClipboardChange()
   // now notify client that somebody changed the clipboard (unless
   // we're the owner).
   if (!MSWindowsClipboard::isOwnedByDeskflow()) {
+    MSWindowsFileTransferManager::instance().clearOutgoingOffers();
     if (m_ownClipboard) {
       LOG_DEBUG("clipboard changed: lost ownership");
       m_ownClipboard = false;
