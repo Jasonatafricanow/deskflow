@@ -1,5 +1,7 @@
 # Fork Improvements (`Jasonatafricanow/deskflow` — `perf/png-clipboard-opt`)
 
+> AI / LLM fork-diff reading guide: [`llms.txt`](llms.txt)
+
 This branch extends upstream [`deskflow/deskflow`](https://github.com/deskflow/deskflow) (`v1.27.0` base, tagged `v1.27.0-opt2` → `v1.27.0-opt4`) with two Windows-focused performance and reliability upgrades for multi-machine LAN workflows (~3,200+ LOC C++ + unit tests):
 
 ## 1. Fast Win32 PNG Clipboard Passthrough & 64 KB TLS Writes
